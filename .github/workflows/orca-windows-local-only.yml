@@ -554,7 +554,23 @@ jobs:
            const evidence={source:SRC,sourceTree:TREE,upstream:UP,upstreamSetup:UP_SETUP,manifest:sha(mf),targets,generated:315,external:66,otherTargetRuntimeExecuted:false,rows:[...built,...pin.files]}
            fs.writeFileSync(p.join(stage,'composition.json'),JSON.stringify(evidence,null,2),{flag:'wx'});console.log('FULL_COMPOSITION '+JSON.stringify({...evidence,rows:undefined}));for(let i=0;i<evidence.rows.length;i+=20)console.log('COMPOSITION_ROWS '+JSON.stringify(evidence.rows.slice(i,i+20)))
           }
-          function preflight(){
+          const nativeDesktopRows=[
+           {source:'native/journal-file-lock/.build/x64/journal-file-lock.exe',pack:'bin/journal-file-lock.exe'},
+           {source:'native/orca-sidecar/.build/win32-x64/orca-sidecar.exe',pack:'bin/orca-sidecar.exe'},
+           {source:'native/orca-terminal-host/.build/win32-x64/orca-terminal-host.exe',pack:'bin/orca-terminal-host.exe'}
+          ]
+          function assertWindowsResources(base,cfg){
+           const entries=cfg.win.extraResources??[];A(entries.length>0)
+           for(const rule of entries){A(typeof rule==='object'&&typeof rule.from==='string');const f=p.resolve(base,rule.from.replaceAll('$'+'{arch}','x64'));A(fs.existsSync(f),'missing Windows resource '+rule.from)}
+           return entries.length
+          }
+          function desktopNativeFacts(base,packed){
+           return nativeDesktopRows.map(row=>{const native=fileUnder(base,row.source),bytes=fs.statSync(native).size,hash=sha(native);A(bytes>0,'empty desktop native helper '+row.source)
+           const fd=fs.openSync(native,'r'),h=Buffer.alloc(64);try{A.equal(fs.readSync(fd,h,0,64,0),64);A.equal(h.toString('ascii',0,2),'MZ');const pe=h.readUInt32LE(60),sig=Buffer.alloc(6);A(pe>=64&&pe+6<=bytes);A.equal(fs.readSync(fd,sig,0,6,pe),6);A.equal(sig.readUInt32LE(0),0x4550);A.equal(sig.readUInt16LE(4),0x8664,'not x64 PE '+row.source)}finally{fs.closeSync(fd)}
+           if(packed){const f=fileUnder(packed,row.pack);A.equal(fs.statSync(f).size,bytes);A.equal(sha(f),hash,'packaged desktop native helper hash differs '+row.pack)}
+           return {...row,bytes,sha256:hash}})
+          }
+          async function preflight(){
            const req=createRequire(p.join(root,'package.json')),native=req('./config/packaged-runtime-node-modules.cjs'),rip=req('./config/bundled-ripgrep-resources.cjs'),arch=req('./config/windows-package-architecture.cjs'),dark=req('./config/dark-build-switches.cjs')
            const gates=[
            ['dark',()=>dark.assertNotDarkBuild(['out/main','out/mobile-web','out/orcad-template'].map(x=>p.join(root,x)),process.env)],
@@ -566,12 +582,31 @@ jobs:
            ['template',()=>req('./config/scripts/orcad-distribution/template/packaged-orcad-template.cjs').assertOrcadTemplateBuilt(root,{...process.env,ORCA_REQUIRE_ORCAD_TEMPLATE:'1'})]]
            A.equal(process.env.ORCA_REQUIRE_ORCAD_TEMPLATE,'1');for(const [name,f] of gates){f();console.log('ORIGINAL_PREFLIGHT '+name+' exit=0')}
            const cfg=req('./config/electron-builder.config.cjs');A.equal(cfg.publish,null)
-           for(const rule of cfg.win.extraResources??[]){A(typeof rule==='object'&&typeof rule.from==='string');const f=p.resolve(root,rule.from.replaceAll('$'+'{arch}','x64'));A(fs.existsSync(f),'missing Windows resource '+rule.from)}
            console.log('ORIGINAL_PREFLIGHT '+gates.length+'/7')
+           // The seven original preflights are complete. The original desktop beforePack
+           // hook materializes these three resources; the earlier server slot did not.
+           // Use the original exact source builders strictly, then still run the genuine
+           // electron-builder beforePack/afterPack lifecycle in the next mandatory stage.
+           A.equal(process.platform,'win32');A.equal(process.arch,'x64');A.equal(process.env.CARGO_NET_OFFLINE,'true')
+           const tools=await Promise.all(['build-journal-file-lock','build-orca-sidecar','build-orca-terminal-host'].map(n=>import(pathToFileURL(p.join(root,'config/scripts/native-build',n+'.mjs')).href)))
+           const builders=[tools[0].buildJournalFileLock,tools[1].buildOrcaSidecar,tools[2].buildOrcaTerminalHost]
+           for(let i=0;i<nativeDesktopRows.length;i++){
+            const row=nativeDesktopRows[i],out=p.join(root,row.source),options=i===0?{glibcFloor:false}:{platform:'win32',optional:false}
+            A.equal(p.resolve(builders[i](out,'x64',options)),p.resolve(out),'original desktop build returned wrong path '+row.source)
+           }
+           const count=assertWindowsResources(root,cfg),rows=desktopNativeFacts(root)
+           fs.writeFileSync(p.join(stage,'desktop-native-preflight.json'),JSON.stringify({count,rows}),{flag:'wx'})
+           console.log('DESKTOP_NATIVE_PREFLIGHT '+JSON.stringify({count,rows}))
           }
           function inventory(){
            const app=p.join(stage,'pack','win-unpacked'),r=p.join(app,'resources'),req=createRequire(p.join(root,'package.json')),comp=json(p.join(stage,'composition.json'))
            A.equal(comp.source,SRC);A.equal(comp.generated,315);A.equal(comp.external,66);logical(r,comp.rows)
+           // Recheck current original hook outputs against the exact packed files: a
+           // second journal C compilation may legally differ from the preflight bytes.
+           const prior=json(p.join(stage,'desktop-native-preflight.json')),cfg=req('./config/electron-builder.config.cjs')
+           A.equal(prior.count,assertWindowsResources(root,cfg));A.equal(prior.rows.length,nativeDesktopRows.length)
+           A.deepEqual(prior.rows.map(x=>({source:x.source,pack:x.pack})),nativeDesktopRows)
+           const currentDesktop=desktopNativeFacts(root,r);console.log('PACKED_DESKTOP_NATIVE '+JSON.stringify({preflight:prior.rows,afterPack:currentDesktop}))
            const asar=req('@electron/asar'),ap=fileUnder(r,'app.asar'),names=asar.listPackage(ap).map(n=>n.replaceAll('\\','/').replace(/^\//,''))
            for(const n of names){safeName(n);noPrivate(n)}const pkg=JSON.parse(asar.extractFile(ap,'package.json').toString());A.equal(pkg.version,'1.4.291');A.equal(pkg.main,'./out/main/index.js');A(names.includes('out/main/index.js')&&names.includes('out/renderer/index.html'))
            const files=listTree(app);for(const row of files){noPrivate(row.path);if(/\.(?:pem|key)$/i.test(row.path)&&row.bytes<1048576)A(!/-----BEGIN (?:ENCRYPTED |RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(fs.readFileSync(fileUnder(app,row.path),'utf8')))}
@@ -597,11 +632,11 @@ jobs:
            const result={source:SRC,sourceTree:TREE,sha256:setupHash,bytes:total,innerSHA256:sha(inner),...range,files:got.length,exactFileHashes:true,logical381:true,asar:names.length,installerExecuted:false,realInstallAccepted:false,otherTargetRuntimeExecuted:false,signed:false,published:false,artifactUploaded:false}
            fs.writeFileSync(p.join(stage,'setup-result.json'),JSON.stringify(result),{flag:'wx'});console.log('INSTALLER_INTEGRITY '+JSON.stringify(result))
           }
-          module.exports={safeName,archiveEntries,archiveOuter,requireFiles,readRows,listTree,copyRange}
-          if(require.main===module)(async()=>{if(mode==='compose')await compose();else if(mode==='preflight')preflight();else if(mode==='inventory')inventory();else if(mode==='verify')verifyInstaller();else throw Error('unknown mode')})().catch(e=>{console.error(e);process.exitCode=1})
+          module.exports={safeName,archiveEntries,archiveOuter,requireFiles,readRows,listTree,copyRange,assertWindowsResources,desktopNativeFacts}
+          if(require.main===module)(async()=>{if(mode==='compose')await compose();else if(mode==='preflight')await preflight();else if(mode==='inventory')inventory();else if(mode==='verify')verifyInstaller();else throw Error('unknown mode')})().catch(e=>{console.error(e);process.exitCode=1})
           '@
           [IO.File]::WriteAllText($qualification,($qualificationText.Replace("`r`n","`n")+[char]10),$utf8)
-          RequireHash $qualification 'b72449922c259480100b798d8fd4cccea1e70a12f3de49a7e3a0409ff2dce1fa'
+          RequireHash $qualification 'e5cf413a3f7b6ebe8b842df96b5ffdaecf4743d1b0523d8f1494712989d8b3dd'
           # The original review file is embedded as exact bytes, not regenerated or republished.
           $approved66=Join-Path $stage2 'approved-66.json'
           $input64=@'
@@ -1076,6 +1111,319 @@ jobs:
           RequireHash $seven '223B873C50380FE9A39F1A22B6ABF8D46DB506E1C08D08312902F6F3CD1F7AC3'
           Record 'stage2-approved-downloads' 0 'exact four fresh official archives, complete length/SHA256, original 3 builder SHA512, valid old signature only'
           # Remaining work has no authorized external acquisition. Original builder cache has the exact archives.
+          # User-approved exact Windows target only: 62 lock-bound crate archives, plus official sparse index metadata.
+          $cargoInputs=Join-Path $stage2 'cargo-win-x64-inputs.cjs'
+          $cargoInputsText=@'
+          'use strict'
+          const A=require('node:assert/strict'),fs=require('node:fs'),p=require('node:path'),crypto=require('node:crypto'),https=require('node:https'),http=require('node:http'),net=require('node:net'),cp=require('node:child_process')
+          const manifestHash='484f5a448020fb45498af9c9001bf6d0d2fb63b301e432a1cf2aeb2caab2a15e'
+          const sha=x=>crypto.createHash('sha256').update(x).digest('hex')
+          function validate(bytes){A.equal(sha(bytes),manifestHash);const m=JSON.parse(bytes);A.equal(m.rows.length,62);A.equal(m.compressedBytes,13489731);const names=new Set();let size=0;for(const r of m.rows){A(/^[a-zA-Z0-9_-]+$/.test(r.name)&&/^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?$/.test(r.version));A(/^[0-9a-f]{64}$/.test(r.sha256));A(Number.isSafeInteger(r.bytes)&&r.bytes>0);A.equal(r.official,`https://static.crates.io/crates/${r.name}/${r.name}-${r.version}.crate`);const k=r.name+'-'+r.version+'.crate';A(!names.has(k));names.add(k);size+=r.bytes}A.equal(size,13489731);return m.rows}
+          function verifyFile(f,row){const st=fs.lstatSync(f);A(st.isFile()&&!st.isSymbolicLink());A.equal(st.size,row.bytes);A.equal(sha(fs.readFileSync(f)),row.sha256)}
+          async function download(row,dest){if(fs.existsSync(dest)){verifyFile(dest,row);return false}
+           await new Promise((resolve,reject)=>{const u=new URL(row.official);A.equal(u.hostname,'static.crates.io');A.equal(u.protocol,'https:');A(!u.search&&!u.hash&&!u.username&&!u.password);let done=false;const finish=e=>{if(done)return;done=true;clearTimeout(deadline);e?reject(e):resolve()};let transfer;const request=https.get(u,{agent:false,headers:{'accept-encoding':'identity'},timeout:30000},res=>{try{A.equal(res.statusCode,200,'no alternate source or redirects');A.equal(Number(res.headers['content-length']),row.bytes,'exact crate size');A(!res.headers['content-encoding']||res.headers['content-encoding']==='identity')}catch(e){res.destroy();finish(e);return}const buffers=[];let total=0;transfer=res;res.on('data',b=>{total+=b.length;if(total>row.bytes){res.destroy(new Error('crate exceeded exact bound'));return}buffers.push(b)});res.on('error',finish);res.on('end',()=>{try{A.equal(total,row.bytes);const raw=Buffer.concat(buffers);A.equal(sha(raw),row.sha256);fs.writeFileSync(dest,raw,{flag:'wx'});finish()}catch(e){finish(e)}})});const deadline=setTimeout(()=>{request.destroy(new Error('crate download deadline'));transfer?.destroy();finish(new Error('crate download deadline'))},60000);request.once('timeout',()=>request.destroy(new Error('crate socket timeout')));request.once('error',finish)});verifyFile(dest,row);return true}
+          function permittedConnect(authority){return authority==='index.crates.io:443'}
+          async function startIndexProxy(){const sockets=new Set();let denied=0,inbound=0;const max=64*1024*1024
+           const server=http.createServer((req,res)=>{denied++;res.writeHead(403);res.end()})
+           server.on('connect',(req,client,head)=>{sockets.add(client);client.on('close',()=>sockets.delete(client));client.on('error',()=>client.destroy());if(!permittedConnect(req.url)||req.headers['proxy-authorization']){denied++;client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');return}const remote=net.connect({host:'index.crates.io',port:443});sockets.add(remote);remote.setTimeout(30000,()=>remote.destroy());client.setTimeout(30000,()=>client.destroy());remote.on('close',()=>{sockets.delete(remote);client.destroy()});client.on('close',()=>remote.destroy());remote.on('error',()=>client.destroy());remote.on('data',b=>{inbound+=b.length;if(inbound>max){for(const s of sockets)s.destroy()}});remote.once('connect',()=>{client.write('HTTP/1.1 200 Connection Established\r\n\r\n');if(head.length)remote.write(head);client.pipe(remote);remote.pipe(client)})})
+           await new Promise((res,rej)=>{server.once('error',rej);server.listen(0,'127.0.0.1',res)});return {url:`http://127.0.0.1:${server.address().port}`,facts:()=>({denied,indexTlsBytes:inbound}),close:async()=>{for(const s of sockets)s.destroy();await new Promise(r=>server.close(r))}}
+          }
+          async function cargo(cargo,args,root,env){await new Promise((resolve,reject)=>{const child=cp.spawn(cargo,args,{cwd:root,env,stdio:'inherit',windowsHide:true,shell:false});child.once('error',reject);child.once('exit',code=>code===0?resolve():reject(new Error('actual Cargo stage exit '+code)))})}
+          async function main(){const [root,cargoPath,manifest]=process.argv.slice(2);A.equal(process.platform,'win32');A.equal(process.arch,'x64');A(p.isAbsolute(root)&&p.isAbsolute(cargoPath)&&p.isAbsolute(manifest));A.equal(process.env.CARGO_REGISTRIES_CRATES_IO_PROTOCOL??'sparse','sparse');const home=process.env.CARGO_HOME;A(home&&p.isAbsolute(home));const cache=p.join(home,'registry/cache/index.crates.io-1949cf8c6b5b557f');A(fs.statSync(cache).isDirectory(),'original Cargo sparse cache unavailable')
+           const rows=validate(fs.readFileSync(manifest)),before=new Set(fs.readdirSync(cache)),allowed=new Set(rows.map(r=>r.name+'-'+r.version+'.crate'));A(before.size>=12,'original launcher/hook cache missing');let got=0;for(const row of rows){const name=row.name+'-'+row.version+'.crate';if(await download(row,p.join(cache,name))){got++;console.log('APPROVED_CRATE '+JSON.stringify({name,bytes:row.bytes,sha256:row.sha256}))}}
+           const proxy=await startIndexProxy();try{const env={...process.env,CARGO_NET_OFFLINE:'false',CARGO_NET_RETRY:'0',CARGO_HTTP_PROXY:proxy.url,HTTP_PROXY:proxy.url,HTTPS_PROXY:proxy.url,ALL_PROXY:proxy.url,NO_PROXY:'',http_proxy:proxy.url,https_proxy:proxy.url,all_proxy:proxy.url,no_proxy:'',CARGO_REGISTRIES_CRATES_IO_PROTOCOL:'sparse',CARGO_HTTP_MULTIPLEXING:'false'};for(const name of ['orca-sidecar','orca-terminal-host'])await cargo(cargoPath,['fetch','--manifest-path',p.join(root,'native',name,'Cargo.toml'),'--locked','--target','x86_64-pc-windows-msvc'],root,env);A.equal(proxy.facts().denied,0,'unapproved index proxy request');console.log('OFFICIAL_INDEX_ONLY '+JSON.stringify(proxy.facts()))}finally{await proxy.close()}
+           for(const f of fs.readdirSync(cache))A(before.has(f)||allowed.has(f),'unexpected new Cargo cache archive '+f);for(const row of rows)verifyFile(p.join(cache,row.name+'-'+row.version+'.crate'),row)
+           console.log('APPROVED_CRATES_VERIFIED '+JSON.stringify({count:62,actualFresh:got,bytes:13489731,manifestSHA256:manifestHash}))
+          }
+          module.exports={validate,verifyFile,permittedConnect,startIndexProxy}
+          if(require.main===module)main().catch(e=>{console.error(e);process.exitCode=1})
+          '@
+          [IO.File]::WriteAllText($cargoInputs,($cargoInputsText.Replace("`r`n","`n")+[char]10),$utf8)
+          RequireHash $cargoInputs '16104cdacc14279cb7f030b72ea3920194148aa76c93ba0f56ccc973a9747c8b'
+          $cargoManifest=Join-Path $stage2 'cargo-win-x64-inputs.json'
+          $cargoManifestB64=@'
+          ew0KICAic2NvcGUiOiAiYWN0dWFsIGxvY2FsIENhcmdvIG1ldGFkYXRhIC0tbG9ja2VkIC0tb2ZmbGluZSAtLWZpbHRlci1wbGF0
+          Zm9ybSB4ODZfNjQtcGMtd2luZG93cy1tc3ZjIHJlc29sdmVkIHBhY2thZ2Ugc2V0IG1pbnVzIDEyIGFjdHVhbCBwcmlvciBsYXVu
+          Y2hlci9ob29rIGNhcmdvIGRvd25sb2FkczsgNTkrMyBleHBsaWNpdGx5IG93bmVyLWFwcHJvdmVkIiwNCiAgImtub3duV2luZG93
+          c1JlZ2lzdHJ5IjogMTIsDQogICJuZXdXaW5kb3dzUmVnaXN0cnkiOiA2MiwNCiAgImNvbXByZXNzZWRCeXRlcyI6IDEzNDg5NzMx
+          LA0KICAicm93cyI6IFsNCiAgICB7DQogICAgICAibmFtZSI6ICJhaG8tY29yYXNpY2siLA0KICAgICAgInZlcnNpb24iOiAiMS4x
+          LjUiLA0KICAgICAgInNoYTI1NiI6ICJjOTgyNjQyZmE5ZTg2MDYwNTY4MjhlZTlhODUwNTczNzIzMDExMGJiMTA5OTE1M2M3OWVm
+          ZTg2NWM1OWQxMmJhIiwNCiAgICAgICJieXRlcyI6IDE4NDMxNSwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5j
+          cmF0ZXMuaW8vY3JhdGVzL2Foby1jb3Jhc2ljay9haG8tY29yYXNpY2stMS4xLjUuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnki
+          OiBbDQogICAgICAgICJvcmNhLXNpZGVjYXIiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJiYXNlNjRj
+          dCIsDQogICAgICAidmVyc2lvbiI6ICIxLjguMyIsDQogICAgICAic2hhMjU2IjogIjJhZjUwMTc3ZTE5MGUwN2EyNmFiNzRmOGIx
+          ZWZiZmUyZWY4N2RhMjExNjIyMTMxOGNiMWMyZTgyYmFmN2RlMDYiLA0KICAgICAgImJ5dGVzIjogMzIyMjcsDQogICAgICAib2Zm
+          aWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9iYXNlNjRjdC9iYXNlNjRjdC0xLjguMy5jcmF0ZSIsDQog
+          ICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsN
+          CiAgICAgICJuYW1lIjogImJpdGZsYWdzIiwNCiAgICAgICJ2ZXJzaW9uIjogIjIuMTMuMiIsDQogICAgICAic2hhMjU2IjogIjNk
+          ZWQ0MDU3YzI1OGJhMTk5ZTJkMjYzODZkM2FmMzc4MDk1N2VjYWVlNmM0ZWY0MDQxYzZiNGI4Yjk3YzBiMDYiLA0KICAgICAgImJ5
+          dGVzIjogNTE2NzgsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9iaXRmbGFncy9i
+          aXRmbGFncy0yLjEzLjIuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXNpZGVjYXIiLA0KICAg
+          ICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAiYmxvY2stYnVm
+          ZmVyIiwNCiAgICAgICJ2ZXJzaW9uIjogIjAuMTAuNCIsDQogICAgICAic2hhMjU2IjogIjMwNzhjNzYyOWI2MmQzZjA0Mzk1MTdm
+          YTM5NDk5NmFjYWNjNWNiYzkxYzVhMjBkOGM2NThlNzdhYmQ1MDNhNzEiLA0KICAgICAgImJ5dGVzIjogMTA1MzgsDQogICAgICAi
+          b2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9ibG9jay1idWZmZXIvYmxvY2stYnVmZmVyLTAuMTAu
+          NC5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAg
+          ICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogImNjIiwNCiAgICAgICJ2ZXJzaW9uIjogIjEuMTYuMCIsDQogICAgICAic2hhMjU2
+          IjogIjc3MzllNDcyOGQ2NGJhOGQyMjZhYWE3YjQzMzI3YWUwZjljOTY4NDViZDU1ZTg0NmUyNjExMTMyOTAwYjNiZTQiLA0KICAg
+          ICAgImJ5dGVzIjogMTY0MTMyLA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvY2Mv
+          Y2MtMS4xNi4wLmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAg
+          ICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAiY2ZnLWlmIiwNCiAgICAgICJ2ZXJzaW9uIjogIjEuMC41IiwNCiAg
+          ICAgICJzaGEyNTYiOiAiNGU3NjQ4MTc1YjQ1YTlhNDg1MzZkNjc2ZjY4ZDkxODI3MDY5OTEwMmFhOGRhYjU0OTZkZjA2OTA0Yzkx
+          NDYwMCIsDQogICAgICAiYnl0ZXMiOiA5NTc4LA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9j
+          cmF0ZXMvY2ZnLWlmL2NmZy1pZi0xLjAuNS5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVy
+          bWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogImNvbnN0LW9pZCIsDQogICAgICAidmVy
+          c2lvbiI6ICIwLjkuNiIsDQogICAgICAic2hhMjU2IjogImMyNDU5Mzc3Mjg1YWQ4NzQwNTRkNzk3ZjNjY2ViZjk4NDk3OGFhMzkx
+          MjlmNmVhZmRlNWNkYzgzMTViNjEyZjgiLA0KICAgICAgImJ5dGVzIjogNDUzODIsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6
+          Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9jb25zdC1vaWQvY29uc3Qtb2lkLTAuOS42LmNyYXRlIiwNCiAgICAgICJyZXF1aXJl
+          ZEJ5IjogWw0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUi
+          OiAiY3B1ZmVhdHVyZXMiLA0KICAgICAgInZlcnNpb24iOiAiMC4yLjE3IiwNCiAgICAgICJzaGEyNTYiOiAiNTllZDU4MzhlZWJi
+          MjZhMmJiMmU1OGY2ZDViNTMxNjk4OWFlOWQwOGJhYjEwZTBlNmQxMDNlNjU2ZDFiMDI4MCIsDQogICAgICAiYnl0ZXMiOiAxMzQ2
+          NiwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL2NwdWZlYXR1cmVzL2NwdWZlYXR1
+          cmVzLTAuMi4xNy5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAg
+          ICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogImNyeXB0by1jb21tb24iLA0KICAgICAgInZlcnNpb24iOiAiMC4x
+          LjciLA0KICAgICAgInNoYTI1NiI6ICI3OGM4MjkyMDU1ZDFjMWRmMGNjZTVkMTgwMzkzZGM4Y2NlMGFiZWMwYTcxMDJhZGI2Yzdi
+          MWVlZjYwMTZkNjBhIiwNCiAgICAgICJieXRlcyI6IDk2MTksDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3Jh
+          dGVzLmlvL2NyYXRlcy9jcnlwdG8tY29tbW9uL2NyeXB0by1jb21tb24tMC4xLjcuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnki
+          OiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJj
+          dXJ2ZTI1NTE5LWRhbGVrIiwNCiAgICAgICJ2ZXJzaW9uIjogIjQuMS40IiwNCiAgICAgICJzaGEyNTYiOiAiMDBlYzYzMjAyMjg1
+          YTM4YjE3M2Y2YTMyZTRkOGFjY2I0MTAwMmQwMDMyOWJmZmFkNGU1OWI5ZjI3NDFkYzhlMiIsDQogICAgICAiYnl0ZXMiOiAzMTY2
+          MDksDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9jdXJ2ZTI1NTE5LWRhbGVrL2N1
+          cnZlMjU1MTktZGFsZWstNC4xLjQuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFs
+          LWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJjdXJ2ZTI1NTE5LWRhbGVrLWRlcml2ZSIsDQog
+          ICAgICAidmVyc2lvbiI6ICIwLjEuMSIsDQogICAgICAic2hhMjU2IjogImY0Njg4MmUxNzk5OWM2Y2M1OTBhZjU5MjI5MDQzMmJl
+          M2JjZTA0MjhjYjBkNWY4YjY3MTVlNGRjN2IzODNlYjMiLA0KICAgICAgImJ5dGVzIjogMTE3MjMsDQogICAgICAib2ZmaWNpYWwi
+          OiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9jdXJ2ZTI1NTE5LWRhbGVrLWRlcml2ZS9jdXJ2ZTI1NTE5LWRhbGVr
+          LWRlcml2ZS0wLjEuMS5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCIN
+          CiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogImRlciIsDQogICAgICAidmVyc2lvbiI6ICIwLjcuMTAiLA0K
+          ICAgICAgInNoYTI1NiI6ICJlN2MxODMyODM3YjkwNWJiZmI1MTAxZTA3Y2MyNGM4ZGVkZGY1MmY5MzIyNWVlZTZlYWQ1ZjRkNjNk
+          NTNkZGNiIiwNCiAgICAgICJieXRlcyI6IDkwMTExLA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5p
+          by9jcmF0ZXMvZGVyL2Rlci0wLjcuMTAuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1p
+          bmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJkaWdlc3QiLA0KICAgICAgInZlcnNpb24i
+          OiAiMC4xMC43IiwNCiAgICAgICJzaGEyNTYiOiAiOWVkOWEyODFmN2JjOWI3NTc2ZTYxNDY4YmE2MTVhNjZhNWM4Y2ZkZmY0MjQy
+          MGE3MGFhODI3MDFhM2IxZTI5MiIsDQogICAgICAiYnl0ZXMiOiAxOTU1NywNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0
+          YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL2RpZ2VzdC9kaWdlc3QtMC4xMC43LmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0K
+          ICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAiZWQyNTUx
+          OSIsDQogICAgICAidmVyc2lvbiI6ICIyLjIuMyIsDQogICAgICAic2hhMjU2IjogIjExNTUzMWJhYmMxMjk2OTZhNThjNjRhNGZl
+          ZjBhOGJmOWU5Njk4NjI5ZmI5N2U5ZTQwNzY3ZDIzNWNmYmNkNTMiLA0KICAgICAgImJ5dGVzIjogMTc4MDIsDQogICAgICAib2Zm
+          aWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9lZDI1NTE5L2VkMjU1MTktMi4yLjMuY3JhdGUiLA0KICAg
+          ICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQog
+          ICAgICAibmFtZSI6ICJlZDI1NTE5LWRhbGVrIiwNCiAgICAgICJ2ZXJzaW9uIjogIjIuMi4wIiwNCiAgICAgICJzaGEyNTYiOiAi
+          NzBlNzk2YzA4MWNlZTY3ZGM3NTVlMWEzNmEwYTE3MmI4OTdmYWI4NWZjM2Y2YmM0ODMwNzk5MWY2NGU0ZWNhOSIsDQogICAgICAi
+          Ynl0ZXMiOiA5ODAzNCwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL2VkMjU1MTkt
+          ZGFsZWsvZWQyNTUxOS1kYWxlay0yLjIuMC5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVy
+          bWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogImZhbGxpYmxlLWl0ZXJhdG9yIiwNCiAg
+          ICAgICJ2ZXJzaW9uIjogIjAuMy4wIiwNCiAgICAgICJzaGEyNTYiOiAiMmFjY2U0YTEwZjEyZGMyZmIxNGEyMTg1ODlkNGYxZjYy
+          ZWYwMTFiMmQwY2M0YjNjYjFiYmE4ZTk0ZGExNDY0OSIsDQogICAgICAiYnl0ZXMiOiAxOTYzOSwNCiAgICAgICJvZmZpY2lhbCI6
+          ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL2ZhbGxpYmxlLWl0ZXJhdG9yL2ZhbGxpYmxlLWl0ZXJhdG9yLTAuMy4w
+          LmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAg
+          IH0sDQogICAgew0KICAgICAgIm5hbWUiOiAiZmFsbGlibGUtc3RyZWFtaW5nLWl0ZXJhdG9yIiwNCiAgICAgICJ2ZXJzaW9uIjog
+          IjAuMS45IiwNCiAgICAgICJzaGEyNTYiOiAiNzM2MDQ5MWNlNjc2YTM2YmY5YmIzYzU2YzFhYTc5MTY1ODE4M2E1NGQyNzQ0MTIw
+          ZjI3Mjg1NzM4ZDkwNDY1YSIsDQogICAgICAiYnl0ZXMiOiA5MjQ5LA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGlj
+          LmNyYXRlcy5pby9jcmF0ZXMvZmFsbGlibGUtc3RyZWFtaW5nLWl0ZXJhdG9yL2ZhbGxpYmxlLXN0cmVhbWluZy1pdGVyYXRvci0w
+          LjEuOS5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0N
+          CiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogImZpbmQtbXN2Yy10b29scyIsDQogICAgICAidmVyc2lvbiI6ICIwLjEuMTgi
+          LA0KICAgICAgInNoYTI1NiI6ICI0YmRmODVhNWJjOGI0OWE3YTEwNDYyNmNkYTBkNzY4N2E2NWFjZjYzMDUyOWI1NDg2Yjg4Zjky
+          YTBkMTE2MGMxIiwNCiAgICAgICJieXRlcyI6IDMzMzc2LA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRl
+          cy5pby9jcmF0ZXMvZmluZC1tc3ZjLXRvb2xzL2ZpbmQtbXN2Yy10b29scy0wLjEuMTguY3JhdGUiLA0KICAgICAgInJlcXVpcmVk
+          QnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6
+          ICJmb2xkaGFzaCIsDQogICAgICAidmVyc2lvbiI6ICIwLjIuMCIsDQogICAgICAic2hhMjU2IjogIjc3Y2UyNGNiNTgyMjhmYmI4
+          YWEwNDE0MjViYjEwNTA4NTBhYzE5MTc3Njg2ZWE2ZTBmNDFhNzA0MTZmNTZmZGIiLA0KICAgICAgImJ5dGVzIjogMjMzMjksDQog
+          ICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9mb2xkaGFzaC9mb2xkaGFzaC0wLjIuMC5j
+          cmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9
+          LA0KICAgIHsNCiAgICAgICJuYW1lIjogImdlbmVyaWMtYXJyYXkiLA0KICAgICAgInZlcnNpb24iOiAiMC4xNC43IiwNCiAgICAg
+          ICJzaGEyNTYiOiAiODU2NDljYTUxZmQ3MjI3MmQ3ODIxYWRhZjI3NGFkOTFjMjg4Mjc3NzEzZDljMTg4MjBkODQ5OWE3ZmY2OWU5
+          YSIsDQogICAgICAiYnl0ZXMiOiAxNTk1MCwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3Jh
+          dGVzL2dlbmVyaWMtYXJyYXkvZ2VuZXJpYy1hcnJheS0wLjE0LjcuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAg
+          ICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJnZXRyYW5kb20i
+          LA0KICAgICAgInZlcnNpb24iOiAiMC4yLjE3IiwNCiAgICAgICJzaGEyNTYiOiAiZmYyYWJjMDBiZTdmY2E2ZWJjNDc0NTI0Njk3
+          YWUyNzZhZDg0N2FkMGE2YjNmYWE0YmNiMDI3ZTlhNDYxNGFkMCIsDQogICAgICAiYnl0ZXMiOiA0MDc4MCwNCiAgICAgICJvZmZp
+          Y2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL2dldHJhbmRvbS9nZXRyYW5kb20tMC4yLjE3LmNyYXRlIiwN
+          CiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAg
+          ew0KICAgICAgIm5hbWUiOiAiaGFzaGJyb3duIiwNCiAgICAgICJ2ZXJzaW9uIjogIjAuMTcuMiIsDQogICAgICAic2hhMjU2Ijog
+          IjczNWVhYTIxYTZhNWZmYjJlODQzNjJmYWFlYjkwYzA1YmE4ZTE5Nzk3Y2EzMDQyODQ3OGNiNmVhM2E0OTIxYmMiLA0KICAgICAg
+          ImJ5dGVzIjogMTU2Mjk5LA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvaGFzaGJy
+          b3duL2hhc2hicm93bi0wLjE3LjIuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFs
+          LWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJoYXNobGluayIsDQogICAgICAidmVyc2lvbiI6
+          ICIwLjEyLjMiLA0KICAgICAgInNoYTI1NiI6ICI4ZmU0YmFkZjZhYTk0YjBjODg4OGEwMWRhOTdjNmM1YjU3NTc1NTZjYTY4Mzg4
+          MGYzYmM3N2ZmM2NhM2QyYWFlIiwNCiAgICAgICJieXRlcyI6IDMzNjg4LA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3Rh
+          dGljLmNyYXRlcy5pby9jcmF0ZXMvaGFzaGxpbmsvaGFzaGxpbmstMC4xMi4zLmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5Ijog
+          Ww0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAiaXRv
+          YSIsDQogICAgICAidmVyc2lvbiI6ICIxLjAuMTkiLA0KICAgICAgInNoYTI1NiI6ICIzYmQxNTc0ZTYxN2E5YTZjMWY4ZjgxODFi
+          ZDdlODQxZTFmMjBlNDI3NzYwN2VmMjg5NDU3NjUxODhkNjI4NGQ0IiwNCiAgICAgICJieXRlcyI6IDE2MDE0LA0KICAgICAgIm9m
+          ZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvaXRvYS9pdG9hLTEuMC4xOS5jcmF0ZSIsDQogICAgICAi
+          cmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2Etc2lkZWNhciIsDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAg
+          ICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJsaWJjIiwNCiAgICAgICJ2ZXJzaW9uIjogIjAuMi4xOTEiLA0KICAg
+          ICAgInNoYTI1NiI6ICI2NWNkODdjOWE2ZDYwNTM2NTgwYjMxNmFkOTg1NzI2MTA0NzMwYTUxNTFjOTk4NDVmMjQ5MDQyOGVmOTEy
+          NDBhIiwNCiAgICAgICJieXRlcyI6IDg1NTQwMSwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8v
+          Y3JhdGVzL2xpYmMvbGliYy0wLjIuMTkxLmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAgICAib3JjYS1zaWRl
+          Y2FyIiwNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjog
+          ImxpYnNxbGl0ZTMtc3lzIiwNCiAgICAgICJ2ZXJzaW9uIjogIjAuMzguMiIsDQogICAgICAic2hhMjU2IjogImYxZDIwYmVmMTdm
+          NTEzYjliMzAwNDUzMjIzMzE4Nzc2OWNkMDcyZDc5MDk3MWY0ZTRkYTBlMzQ2ZWI2NDAxZTgiLA0KICAgICAgImJ5dGVzIjogNTM2
+          MTczOSwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL2xpYnNxbGl0ZTMtc3lzL2xp
+          YnNxbGl0ZTMtc3lzLTAuMzguMi5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwt
+          aG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogImxvZyIsDQogICAgICAidmVyc2lvbiI6ICIwLjQu
+          MzUiLA0KICAgICAgInNoYTI1NiI6ICI1ZDE1Zjg2ZDEyZGE0NGNkOGQ0ZWMzYzczOTg0NTM3ZWI3ZjRjYWRjYjk3NzZhNTc1YTBh
+          OGEwNWNhMTEwMDVjIiwNCiAgICAgICJieXRlcyI6IDU0MDkzLA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNy
+          YXRlcy5pby9jcmF0ZXMvbG9nL2xvZy0wLjQuMzUuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNh
+          LXNpZGVjYXIiLA0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5h
+          bWUiOiAibWVtY2hyIiwNCiAgICAgICJ2ZXJzaW9uIjogIjIuOC4zIiwNCiAgICAgICJzaGEyNTYiOiAiY2Y4YmFmMWM1NWU2MmZm
+          Y2FjZTdhOWYwNmY0YmQ5Y2QzZjBjNGJlYjAyMmQzYjM2NzI1NmI5MWI4NzUxM2Q5OCIsDQogICAgICAiYnl0ZXMiOiA5OTE2NSwN
+          CiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL21lbWNoci9tZW1jaHItMi44LjMuY3Jh
+          dGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXNpZGVjYXIiLA0KICAgICAgICAib3JjYS10ZXJtaW5h
+          bC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAibm90aWZ5IiwNCiAgICAgICJ2ZXJzaW9uIjog
+          IjguMi4yIiwNCiAgICAgICJzaGEyNTYiOiAiYzQxYTA0YTVmNTlkZjkzMjJjYzY1NzI4NmRkMmQ3OWY5MDgxNjExOWIyMmM1Zjg0
+          NzYwN2M4NTAxMTAyMDVhYiIsDQogICAgICAiYnl0ZXMiOiA2NDA1OCwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRp
+          Yy5jcmF0ZXMuaW8vY3JhdGVzL25vdGlmeS9ub3RpZnktOC4yLjIuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAg
+          ICAgICJvcmNhLXNpZGVjYXIiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJub3RpZnktdHlwZXMiLA0K
+          ICAgICAgInZlcnNpb24iOiAiMi4zLjEiLA0KICAgICAgInNoYTI1NiI6ICJjYmQwNDRlODVkZjNkOTM5ZDhlMzJhMWMzNWEzYjcz
+          N2M3ZDBhNGVlYjdhY2Q3MzdiZDIwNzY0NGUwMGY0ZTVmIiwNCiAgICAgICJieXRlcyI6IDI1MTcxLA0KICAgICAgIm9mZmljaWFs
+          IjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvbm90aWZ5LXR5cGVzL25vdGlmeS10eXBlcy0yLjMuMS5jcmF0ZSIs
+          DQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2Etc2lkZWNhciINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAg
+          ICAgICJuYW1lIjogInBrY3M4IiwNCiAgICAgICJ2ZXJzaW9uIjogIjAuMTAuMiIsDQogICAgICAic2hhMjU2IjogImY5NTBiMjM3
+          Nzg0NWNlYmU1Y2Y4YjUxNjVjYjNjYzFhNWUwZmE1Y2ZhM2UxZjdmNTU3MDdkOGZkODJlMGE3YjciLA0KICAgICAgImJ5dGVzIjog
+          MjYzNjAsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9wa2NzOC9wa2NzOC0wLjEw
+          LjIuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBdDQog
+          ICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJwa2ctY29uZmlnIiwNCiAgICAgICJ2ZXJzaW9uIjogIjAuMy4zNCIsDQogICAg
+          ICAic2hhMjU2IjogImY2YjQ2NGZiYzc0ZTE0OWEzOTI0MzZiMTdkNTIzZjc2OWUwNTdjYjY4NzdmNmE1YzQ2MThiYzZmMTE4MDA1
+          NDgiLA0KICAgICAgImJ5dGVzIjogMjEzNzAsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2Ny
+          YXRlcy9wa2ctY29uZmlnL3BrZy1jb25maWctMC4zLjM0LmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAgICAi
+          b3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAicmFuZF9jb3JlIiwNCiAg
+          ICAgICJ2ZXJzaW9uIjogIjAuNi40IiwNCiAgICAgICJzaGEyNTYiOiAiZWMwYmU0Nzk1ZTJmNmEyODA2OWJlYzBiNWZmM2UyYWM5
+          YmFmYzk5ZTZhOWE3ZGMzNTQ3OTk2YzVjODE2OTIyYyIsDQogICAgICAiYnl0ZXMiOiAyMjY2NiwNCiAgICAgICJvZmZpY2lhbCI6
+          ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3JhbmRfY29yZS9yYW5kX2NvcmUtMC42LjQuY3JhdGUiLA0KICAgICAg
+          InJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAg
+          ICAibmFtZSI6ICJyZWdleCIsDQogICAgICAidmVyc2lvbiI6ICIxLjEzLjIiLA0KICAgICAgInNoYTI1NiI6ICI5ODA3YWYwZTYz
+          OGMxMmU3NTNhYTFiNGU2MDE3OTFiZjJhOGY3MTI3NDAyM2M4YmJlZWMxMmZjMTQ5OTUwODU3IiwNCiAgICAgICJieXRlcyI6IDE2
+          MjU5NCwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3JlZ2V4L3JlZ2V4LTEuMTMu
+          Mi5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2Etc2lkZWNhciINCiAgICAgIF0NCiAgICB9LA0K
+          ICAgIHsNCiAgICAgICJuYW1lIjogInJlZ2V4LWF1dG9tYXRhIiwNCiAgICAgICJ2ZXJzaW9uIjogIjAuNC4xOSIsDQogICAgICAi
+          c2hhMjU2IjogIjQxZDYwZWYwN2RmNDU3NTA2YTBhMWEyMDczMTEyZWI0YWFlNTczM2RiZDI4MTNjM2RhNzdkMWIwZmQ0NDExNTgi
+          LA0KICAgICAgImJ5dGVzIjogNjMwNzk4LA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0
+          ZXMvcmVnZXgtYXV0b21hdGEvcmVnZXgtYXV0b21hdGEtMC40LjE5LmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAg
+          ICAgICAib3JjYS1zaWRlY2FyIg0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAicmVnZXgtc3ludGF4IiwN
+          CiAgICAgICJ2ZXJzaW9uIjogIjAuOC4xMiIsDQogICAgICAic2hhMjU2IjogImQ5MDIwNDZlNmEyOGExZTRjM2NhYjk3MjU4YTBj
+          ZTExZTk5NDkwM2YwMWMyZDk3YTk0NDdhMGIzZGY4NWY0ZjYiLA0KICAgICAgImJ5dGVzIjogMzU5NjMwLA0KICAgICAgIm9mZmlj
+          aWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvcmVnZXgtc3ludGF4L3JlZ2V4LXN5bnRheC0wLjguMTIuY3Jh
+          dGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXNpZGVjYXIiDQogICAgICBdDQogICAgfSwNCiAgICB7
+          DQogICAgICAibmFtZSI6ICJydXNxbGl0ZSIsDQogICAgICAidmVyc2lvbiI6ICIwLjQwLjIiLA0KICAgICAgInNoYTI1NiI6ICIy
+          M2YyYTk3ZGEzZTM4NzNjNzNjYjJhMmU3MWIzNWM0MGZmOTVlMGIxZWVmYThkNzJkODQ5OWE2OTI4YzNiNWIzIiwNCiAgICAgICJi
+          eXRlcyI6IDE3NzIxNSwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3J1c3FsaXRl
+          L3J1c3FsaXRlLTAuNDAuMi5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9z
+          dCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogInJ1c3RjX3ZlcnNpb24iLA0KICAgICAgInZlcnNpb24i
+          OiAiMC40LjEiLA0KICAgICAgInNoYTI1NiI6ICJjZmNiM2EyMmVmNDZlODViNDVkZTZlZTdlNzlkMDYzMzE5ZWJiNjU5NGZhYWZj
+          ZjFjMjI1ZWE5MmFiNmU5YjkyIiwNCiAgICAgICJieXRlcyI6IDEyMjQ1LA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3Rh
+          dGljLmNyYXRlcy5pby9jcmF0ZXMvcnVzdGNfdmVyc2lvbi9ydXN0Y192ZXJzaW9uLTAuNC4xLmNyYXRlIiwNCiAgICAgICJyZXF1
+          aXJlZEJ5IjogWw0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5h
+          bWUiOiAic2FtZS1maWxlIiwNCiAgICAgICJ2ZXJzaW9uIjogIjEuMC42IiwNCiAgICAgICJzaGEyNTYiOiAiOTNmYzFkYzNhYWE5
+          YmZlZDk1ZTAyZTZlYWRhYmI0YmFmN2UzMDc4YjBiZDFiNGQ3YjZiMGI2ODM3ODkwMDUwMiIsDQogICAgICAiYnl0ZXMiOiAxMDE4
+          MywNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3NhbWUtZmlsZS9zYW1lLWZpbGUt
+          MS4wLjYuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXNpZGVjYXIiDQogICAgICBdDQogICAg
+          fSwNCiAgICB7DQogICAgICAibmFtZSI6ICJzZW12ZXIiLA0KICAgICAgInZlcnNpb24iOiAiMS4wLjI4IiwNCiAgICAgICJzaGEy
+          NTYiOiAiOGE3ODUyZDAyZmM4NDg5ODJlMGMxNjdlZjE2M2FhZmY5Y2Q5MWRjNjQwYmE4NWUyNjNjYjFjZTQ2ZmFlNTFjZCIsDQog
+          ICAgICAiYnl0ZXMiOiAzMzA2NCwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3Nl
+          bXZlci9zZW12ZXItMS4wLjI4LmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAgICAib3JjYS10ZXJtaW5hbC1o
+          b3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAic2VyZGUiLA0KICAgICAgInZlcnNpb24iOiAiMS4w
+          LjIyOSIsDQogICAgICAic2hhMjU2IjogIjQxNDg1OTBhZmViYWRhMzg2Njg4ZjE4NzczZGE2MTc3OTJiZjJlZjAzZmZjMWU0Y2Jk
+          MmIxZDQ1YjAyM2UwYmEiLA0KICAgICAgImJ5dGVzIjogODM2NjksDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMu
+          Y3JhdGVzLmlvL2NyYXRlcy9zZXJkZS9zZXJkZS0xLjAuMjI5LmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAg
+          ICAib3JjYS1zaWRlY2FyIiwNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAg
+          ICAgICJuYW1lIjogInNlcmRlX2pzb24iLA0KICAgICAgInZlcnNpb24iOiAiMS4wLjE1NCIsDQogICAgICAic2hhMjU2IjogImU3
+          ZTljYzhiMWI4NTI2NDA3NGZiY2MwMmE4ODY4MGM0MDk2YjFlNDdkZjhmNzM5ZGNlYjAzYmY0ODJmMDRiZDYiLA0KICAgICAgImJ5
+          dGVzIjogMTU4MDc5LA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvc2VyZGVfanNv
+          bi9zZXJkZV9qc29uLTEuMC4xNTQuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXNpZGVjYXIi
+          LA0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAic2hh
+          MiIsDQogICAgICAidmVyc2lvbiI6ICIwLjEwLjkiLA0KICAgICAgInNoYTI1NiI6ICJhNzUwN2Q4MTk3NjlkMDFhMzY1YWI3MDc3
+          OTRhNDA4NDM5MmM4MjRmNTRhN2E2YTc4NjJmOGMzZDA4OTJiMjgzIiwNCiAgICAgICJieXRlcyI6IDI5MjcxLA0KICAgICAgIm9m
+          ZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvc2hhMi9zaGEyLTAuMTAuOS5jcmF0ZSIsDQogICAgICAi
+          cmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAg
+          ICJuYW1lIjogInNobGV4IiwNCiAgICAgICJ2ZXJzaW9uIjogIjIuMC4xIiwNCiAgICAgICJzaGEyNTYiOiAiZjhmYWRkNTljODU1
+          ZWYyMDgwZGVjZGVmOGZmMTYxZWI2NjYxYjg2OTMzYzlkODJlNWJhMjlkYzYwMmE1NWFiYSIsDQogICAgICAiYnl0ZXMiOiAxOTMz
+          MiwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3NobGV4L3NobGV4LTIuMC4xLmNy
+          YXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0s
+          DQogICAgew0KICAgICAgIm5hbWUiOiAic2lnbmF0dXJlIiwNCiAgICAgICJ2ZXJzaW9uIjogIjIuMi4wIiwNCiAgICAgICJzaGEy
+          NTYiOiAiNzc1NDkzOTk1NTJkZTQ1YTg5OGE1ODBjMWI0MWQ0NDViZjczMGRmODY3Y2M0NGU2YzAyMzNiYmM0YjgzMjlkZSIsDQog
+          ICAgICAiYnl0ZXMiOiAxNTUzMSwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3Np
+          Z25hdHVyZS9zaWduYXR1cmUtMi4yLjAuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1p
+          bmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJzbWFsbHZlYyIsDQogICAgICAidmVyc2lv
+          biI6ICIxLjE2LjciLA0KICAgICAgInNoYTI1NiI6ICJhNDVjOWIzN2YzNTNlMmFmN2Q2ZDE5YmVlOWFmOTFmYjBjNDZkZWMwY2Rm
+          OTJmYTAxNGU4ODJlZTkxNmNiNTZiIiwNCiAgICAgICJieXRlcyI6IDM3MDAxLA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8v
+          c3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvc21hbGx2ZWMvc21hbGx2ZWMtMS4xNi43LmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5
+          IjogWw0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAi
+          c3BraSIsDQogICAgICAidmVyc2lvbiI6ICIwLjcuMyIsDQogICAgICAic2hhMjU2IjogImQ5MWVkNmM4NThiMDFmOTQyY2Q1NmIz
+          N2E5NGIzZTBhMTc5ODI5MDMyN2QxMjM2ZTRkOWNmNGVhY2E0NGQyOWQiLA0KICAgICAgImJ5dGVzIjogMTY0MDksDQogICAgICAi
+          b2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9zcGtpL3Nwa2ktMC43LjMuY3JhdGUiLA0KICAgICAg
+          InJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAg
+          ICAibmFtZSI6ICJzdWJ0bGUiLA0KICAgICAgInZlcnNpb24iOiAiMi42LjEiLA0KICAgICAgInNoYTI1NiI6ICIxM2MyYmRkZWNj
+          NTdiMzg0ZGVlMTg2NTIzNThmYjIzMTcyZmFjYjhhMmM1MWNjYzEwZDc0YzE1N2JkZWEzMjkyIiwNCiAgICAgICJieXRlcyI6IDE0
+          NTYyLA0KICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvc3VidGxlL3N1YnRsZS0yLjYu
+          MS5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAg
+          ICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogInN5biIsDQogICAgICAidmVyc2lvbiI6ICIyLjAuMTE5IiwNCiAgICAgICJzaGEy
+          NTYiOiAiODcyODMxYjY0MmQxYTA3OTk5YTk2MmEzNTFlZDM1Yjk1NWVhMmNmYzhmMzg2MjA5MWUyYTI0MGE4NGYxNzI5NyIsDQog
+          ICAgICAiYnl0ZXMiOiAzMDc0MDcsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy9z
+          eW4vc3luLTIuMC4xMTkuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3Qi
+          DQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJzeW4iLA0KICAgICAgInZlcnNpb24iOiAiMy4wLjEwIiwN
+          CiAgICAgICJzaGEyNTYiOiAiNGFlOWNjYmVhM2E3YjBiMDk0NDMwMzY0OTBjOGYzNGE4YjFiNzYwZmQzNDVlNWMwZGFlMGFhYzcx
+          OGZhZWE3OSIsDQogICAgICAiYnl0ZXMiOiAzMTQyMTQsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVz
+          LmlvL2NyYXRlcy9zeW4vc3luLTMuMC4xMC5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2Etc2lk
+          ZWNhciIsDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6
+          ICJ0eXBlbnVtIiwNCiAgICAgICJ2ZXJzaW9uIjogIjEuMjAuMSIsDQogICAgICAic2hhMjU2IjogImI2ZjVlODcwYmU2YzNiMzcx
+          Yjc3ZmUwZWUwYmFmYjg1OWZhNDk2NGI0NDA0YzI3ZGUxZDM4MDA0M2M0ZGRhMjAiLA0KICAgICAgImJ5dGVzIjogMTA1NDc5LA0K
+          ICAgICAgIm9mZmljaWFsIjogImh0dHBzOi8vc3RhdGljLmNyYXRlcy5pby9jcmF0ZXMvdHlwZW51bS90eXBlbnVtLTEuMjAuMS5j
+          cmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9
+          LA0KICAgIHsNCiAgICAgICJuYW1lIjogInVuaWNvZGUtaWRlbnQiLA0KICAgICAgInZlcnNpb24iOiAiMS4wLjI3IiwNCiAgICAg
+          ICJzaGEyNTYiOiAiYTJjNzU0ZDZjMzM3OTVhMWMzMjQ3Mjc0MjhlNWE3ZGVkYjViMDYxOTVmOTg5MGJkYmNiYTc2MGQzZTI0NjU2
+          MyIsDQogICAgICAiYnl0ZXMiOiA0ODgwNywNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3Jh
+          dGVzL3VuaWNvZGUtaWRlbnQvdW5pY29kZS1pZGVudC0xLjAuMjcuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAg
+          ICAgICJvcmNhLXNpZGVjYXIiLA0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAgIH0sDQogICAgew0K
+          ICAgICAgIm5hbWUiOiAidmNwa2ciLA0KICAgICAgInZlcnNpb24iOiAiMC4yLjE1IiwNCiAgICAgICJzaGEyNTYiOiAiYWNjZDRl
+          YTYyZjdiYjdhODJmZTIzMDY2ZmIwOTU3ZDQ4ZWY2NzdmNmVlYjgyMTVmMzcyZjUyZTQ4YmIzMjQyNiIsDQogICAgICAiYnl0ZXMi
+          OiAyMjg3MzUsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy92Y3BrZy92Y3BrZy0w
+          LjIuMTUuY3JhdGUiLA0KICAgICAgInJlcXVpcmVkQnkiOiBbDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhvc3QiDQogICAgICBd
+          DQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJ3YWxrZGlyIiwNCiAgICAgICJ2ZXJzaW9uIjogIjIuNS4xIiwNCiAgICAg
+          ICJzaGEyNTYiOiAiYjQyZTI5NWI3NDUyYzQ2MDQ5ODIyODBkODU4NjAwMWZjYWQ5YjhiMjAxY2FjNjdiY2E5NzcxZTdhNzQ3NTQw
+          MyIsDQogICAgICAiYnl0ZXMiOiAyNTQ4NiwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3Jh
+          dGVzL3dhbGtkaXIvd2Fsa2Rpci0yLjUuMS5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2Etc2lk
+          ZWNhciINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogIndpbmFwaS11dGlsIiwNCiAgICAgICJ2ZXJzaW9u
+          IjogIjAuMS4xMSIsDQogICAgICAic2hhMjU2IjogImMyYTdiMWMwM2M4NzYxMjJhYTQzZjMwMjBlNmMzYzNlZTVjMDUwODFjOWEw
+          MDczOWZhZjc1MDNhZWJhMTBkMjIiLA0KICAgICAgImJ5dGVzIjogMTMzNjgsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9z
+          dGF0aWMuY3JhdGVzLmlvL2NyYXRlcy93aW5hcGktdXRpbC93aW5hcGktdXRpbC0wLjEuMTEuY3JhdGUiLA0KICAgICAgInJlcXVp
+          cmVkQnkiOiBbDQogICAgICAgICJvcmNhLXNpZGVjYXIiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJ3
+          aW5kb3dzLWxpbmsiLA0KICAgICAgInZlcnNpb24iOiAiMC4yLjEiLA0KICAgICAgInNoYTI1NiI6ICJmMDgwNTIyMmU1N2Y3NTIx
+          ZDZhNjJlMzZmYTkxNjNiYzg5MWFjZDQyMmY5NzFkZWZlOTdkNjRlNzBkMGE0ZmU1IiwNCiAgICAgICJieXRlcyI6IDYxMzMsDQog
+          ICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2NyYXRlcy93aW5kb3dzLWxpbmsvd2luZG93cy1saW5r
+          LTAuMi4xLmNyYXRlIiwNCiAgICAgICJyZXF1aXJlZEJ5IjogWw0KICAgICAgICAib3JjYS1zaWRlY2FyIiwNCiAgICAgICAgIm9y
+          Y2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogIndpbmRvd3Mtc3lzIiwNCiAg
+          ICAgICJ2ZXJzaW9uIjogIjAuNjEuMiIsDQogICAgICAic2hhMjU2IjogImFlMTM3MjI5YmNiZDZjZGYwZjdiODBhMzFkZjYxNzY2
+          MTQ1MDc3ZGRmNDk0MTZhNzI4YjAyY2IzOTIxZmYzZmMiLA0KICAgICAgImJ5dGVzIjogMjUxNzE4NiwNCiAgICAgICJvZmZpY2lh
+          bCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3dpbmRvd3Mtc3lzL3dpbmRvd3Mtc3lzLTAuNjEuMi5jcmF0ZSIs
+          DQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAgICAgIm9yY2Etc2lkZWNhciIsDQogICAgICAgICJvcmNhLXRlcm1pbmFsLWhv
+          c3QiDQogICAgICBdDQogICAgfSwNCiAgICB7DQogICAgICAibmFtZSI6ICJ6ZXJvaXplIiwNCiAgICAgICJ2ZXJzaW9uIjogIjEu
+          OS4yIiwNCiAgICAgICJzaGEyNTYiOiAiODVjY2ZmOGE0ODA1YWJhMWVhYTRjZDRhZmNkNDlmNzU1N2RkMmNmNWZkNzlmZmMzN2Y4
+          OTU5NDY2ZWZmYzVhYSIsDQogICAgICAiYnl0ZXMiOiAzMDUyOSwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5j
+          cmF0ZXMuaW8vY3JhdGVzL3plcm9pemUvemVyb2l6ZS0xLjkuMi5jcmF0ZSIsDQogICAgICAicmVxdWlyZWRCeSI6IFsNCiAgICAg
+          ICAgIm9yY2EtdGVybWluYWwtaG9zdCINCiAgICAgIF0NCiAgICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogInptaWoiLA0KICAg
+          ICAgInZlcnNpb24iOiAiMS4wLjIzIiwNCiAgICAgICJzaGEyNTYiOiAiMjk2NjZkMGFiYmZhZDFlM2RjNGRjZjYxNDQ3MzBkZDNh
+          M2FiMjI1YmJiZGFjODMzMTkzNDViMWI0NGNjZmMxYiIsDQogICAgICAiYnl0ZXMiOiAyODYxMiwNCiAgICAgICJvZmZpY2lhbCI6
+          ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3ptaWovem1pai0xLjAuMjMuY3JhdGUiLA0KICAgICAgInJlcXVpcmVk
+          QnkiOiBbDQogICAgICAgICJvcmNhLXNpZGVjYXIiLA0KICAgICAgICAib3JjYS10ZXJtaW5hbC1ob3N0Ig0KICAgICAgXQ0KICAg
+          IH0sDQogICAgew0KICAgICAgIm5hbWUiOiAicHJvYy1tYWNybzIiLA0KICAgICAgInZlcnNpb24iOiAiMS4wLjEwNyIsDQogICAg
+          ICAic2hhMjU2IjogIjk4NWU3ZWM5YmI3NDVlNmNlNjUzNWI1NDRkODRkNmNkNmY3YWQ4YmQ3MTFjMzk4OTM4YWU5ODNiOTFhNzY2
+          ZDkiLA0KICAgICAgImJ5dGVzIjogNTk1ODgsDQogICAgICAib2ZmaWNpYWwiOiAiaHR0cHM6Ly9zdGF0aWMuY3JhdGVzLmlvL2Ny
+          YXRlcy9wcm9jLW1hY3JvMi9wcm9jLW1hY3JvMi0xLjAuMTA3LmNyYXRlIg0KICAgIH0sDQogICAgew0KICAgICAgIm5hbWUiOiAi
+          cXVvdGUiLA0KICAgICAgInZlcnNpb24iOiAiMS4wLjQ3IiwNCiAgICAgICJzaGEyNTYiOiAiMWZiZjRkYjE0MmE0NzNhOGQ4MGMy
+          NmJiZjE4NDU0ZWQ0NThiZjhkMjZjODIxOWMzMzFkYWVjZmRiZDA3OTAwMSIsDQogICAgICAiYnl0ZXMiOiAzMTYyMiwNCiAgICAg
+          ICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8vY3JhdGVzL3F1b3RlL3F1b3RlLTEuMC40Ny5jcmF0ZSINCiAg
+          ICB9LA0KICAgIHsNCiAgICAgICJuYW1lIjogInNlcmRlX2Rlcml2ZSIsDQogICAgICAidmVyc2lvbiI6ICIxLjAuMjI5IiwNCiAg
+          ICAgICJzaGEyNTYiOiAiZTdhNWQ3MTI2M2E1YTdkNDdiNDFmNmIzZjA2YmEyNzZmMTBjYzE4YjA5MzFmMTc5OWY3MTA1NzhlMjMw
+          OTM0OCIsDQogICAgICAiYnl0ZXMiOiA1OTg2NCwNCiAgICAgICJvZmZpY2lhbCI6ICJodHRwczovL3N0YXRpYy5jcmF0ZXMuaW8v
+          Y3JhdGVzL3NlcmRlX2Rlcml2ZS9zZXJkZV9kZXJpdmUtMS4wLjIyOS5jcmF0ZSINCiAgICB9DQogIF0NCn0=
+          '@
+          [IO.File]::WriteAllBytes($cargoManifest,[Convert]::FromBase64String($cargoManifestB64))
+          RequireHash $cargoManifest '484f5a448020fb45498af9c9001bf6d0d2fb63b301e432a1cf2aeb2caab2a15e'
+          Assert-PinnedRust;Check-Locks
+          if(-not (RunPhase 'stage2-cargo-win-x64-inputs' $node @($cargoInputs,$src,$cargo,$cargoManifest) $src 10)){throw 'Approved exact Windows Rust inputs refused'}
+          Assert-PinnedRust;Check-Locks
           $guard=Join-Path $stage2 'offline-guard.cjs'
           $guardText=@'
           'use strict';
@@ -1116,7 +1464,7 @@ jobs:
           if(-not (RunPhase 'stage2-complete-nine-template' $node @($qualification,'compose',$src,$stage2,$seven) $src 12)){throw 'Actual source/external composition failed'}
           $fullNine=$true
           if(-not (RunPhase 'stage2-strict-pnpm' $pnpm @('--workspace-root','exec','pwd') $src 3)){throw 'Original strict workspace gate refused'}
-          if(-not (RunPhase 'stage2-original-seven-preflight' $node @($qualification,'preflight',$src,$stage2,$seven) $src 4)){throw 'Original preflight refused'}
+          if(-not (RunPhase 'stage2-original-seven-preflight' $node @($qualification,'preflight',$src,$stage2,$seven) $src 12)){throw 'Original preflight refused'}
           Check-Locks
           $electronDist=Join-Path $src 'node_modules/electron/dist'
           $electronExe=Join-Path $electronDist 'electron.exe'
@@ -1174,7 +1522,7 @@ jobs:
               foreach($r in $results){Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ('| '+$r.stage+' | '+$r.exit+' |')}
             }
           }
-          $required=@('source','pinned-host-tools','native-host-prerequisites','root-locked-install','rebuild-locked-bun','original-workspace-build','mobile-frozen-install','strict-cli','typecheck-ci','typecheck-e2e','mobile-typecheck','mobile-test-typecheck','original-product-javascript','original-electron-native-runtime','original-product-host-build','win32-x64-real-native-prebuild','win32-x64-slot-require','win32-x64-slot-smoke','win32-x64-partial-template','win32-x64-partial-template-integrity','stage2-approved-downloads','stage2-complete-nine-template','stage2-strict-pnpm','stage2-original-seven-preflight','stage2-real-original-before-after-pack','stage2-packaged-inventory','stage2-original-nsis','stage2-installer-extract-integrity','stage2-final-unsigned-proof','unchanged-source-locks')
+          $required=@('source','pinned-host-tools','native-host-prerequisites','root-locked-install','rebuild-locked-bun','original-workspace-build','mobile-frozen-install','strict-cli','typecheck-ci','typecheck-e2e','mobile-typecheck','mobile-test-typecheck','original-product-javascript','original-electron-native-runtime','original-product-host-build','win32-x64-real-native-prebuild','win32-x64-slot-require','win32-x64-slot-smoke','win32-x64-partial-template','win32-x64-partial-template-integrity','stage2-approved-downloads','stage2-cargo-win-x64-inputs','stage2-complete-nine-template','stage2-strict-pnpm','stage2-original-seven-preflight','stage2-real-original-before-after-pack','stage2-packaged-inventory','stage2-original-nsis','stage2-installer-extract-integrity','stage2-final-unsigned-proof','unchanged-source-locks')
           $bad=@($results | Where-Object {$_.exit -ne 0})
           $missing=@($required | Where-Object { $name=$_; @($results|Where-Object {$_.stage -ceq $name}).Count -ne 1 })
           $unexpected=@($results|Where-Object {$_.stage -cnotin $required})
