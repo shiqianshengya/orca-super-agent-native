@@ -57,6 +57,7 @@ jobs:
           $utf8 = [Text.UTF8Encoding]::new($false)
           $results = [Collections.Generic.List[object]]::new()
           $jobClock = [Diagnostics.Stopwatch]::StartNew()
+          $fullNine=$false;$fullNSIS=$false;$officialCount=0
           function Record([string]$Name,[int]$Exit,[string]$Detail) {
             $row = [ordered]@{ stage=$Name; exit=$Exit; detail=$Detail; at=[DateTime]::UtcNow.ToString('o') }
             $results.Add($row)
@@ -402,6 +403,753 @@ jobs:
               Record 'win32-x64-real-native-prebuild' 125 'native host prerequisite unavailable'
               Record 'win32-x64-partial-template' 125 'native host prerequisite unavailable'
             }
+          # Phase II: exact four public archives, no artifact, no signing and no release.
+          $phaseOneNames=@('source','pinned-host-tools','native-host-prerequisites','root-locked-install','rebuild-locked-bun','original-workspace-build','mobile-frozen-install','strict-cli','typecheck-ci','typecheck-e2e','mobile-typecheck','mobile-test-typecheck','original-product-javascript','original-electron-native-runtime','original-product-host-build','win32-x64-real-native-prebuild','win32-x64-slot-require','win32-x64-slot-smoke','win32-x64-partial-template','win32-x64-partial-template-integrity')
+          if($results.Count -ne $phaseOneNames.Count -or @($results|Where-Object {$_.exit -ne 0}).Count -ne 0 -or @($phaseOneNames|Where-Object {$n=$_;@($results|Where-Object {$_.stage -ceq $n}).Count -ne 1}).Count -ne 0){throw 'Phase I incomplete; no Phase II acquisition or packaging'}
+          Assert-PinnedRust
+          Check-Locks
+          $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
+          if($disk.AvailableFreeSpace -lt 4GB){throw 'Stage II insufficient isolated free disk (4 GiB reserve required)'}
+          Write-Host ('STAGE2_DISK_START_BYTES '+$disk.AvailableFreeSpace)
+          $stage2=Join-Path $root 'stage2'
+          $null=New-Item -ItemType Directory -Path $stage2
+          $qualification=Join-Path $stage2 'qualification.cjs'
+          $qualificationText=@'
+          'use strict'
+          const fs=require('node:fs'),p=require('node:path'),crypto=require('node:crypto'),A=require('node:assert/strict'),cp=require('node:child_process'),{createRequire}=require('node:module'),{pathToFileURL}=require('node:url')
+          const [mode,root,stage,seven]=process.argv.slice(2)
+          const SRC='e6d773d25a4aeeb2473d216e435d532cfb0c41bb',TREE='d8b3394e227cc886c4cc9080bd2e4cee848a3946',UP='98bb6c116ee9f2844960515b787a1bfa1e281056',WIN='win32-x64'
+          const OLD_HASH='505e34e9fb8fe5f34293a8cbe08c996cbf2b97c5263cb666d8e662f14e7cb34e',UP_SETUP='4188c17dc11f6d2f85f13e9d88cc6bb99419b3c9fd9620375bc7b94de492b605'
+          const ELEVATE_HASH='9b1fbf0c11c520ae714af8aa9af12cfd48503eedecd7398d8992ee94d1b4dc37'
+          const json=f=>JSON.parse(fs.readFileSync(f,'utf8'))
+          const sha=f=>{A(fs.lstatSync(f).isFile(),'not a regular file '+f);const h=crypto.createHash('sha256'),fd=fs.openSync(f,'r'),buf=Buffer.allocUnsafe(1048576);try{let n;while((n=fs.readSync(fd,buf,0,buf.length,null)))h.update(buf.subarray(0,n));return h.digest('hex')}finally{fs.closeSync(fd)}}
+          const same=(a,b)=>A.deepEqual([...a].sort(),[...b].sort())
+          function safeName(n){
+           A(typeof n==='string'&&n.length>0&&!/[\x00-\x1f\x7f:\\*?"<>|]/.test(n),'unsafe name '+n)
+           for(const x of n.split('/')) A(x!=='.'&&x!=='..'&&x.length>0&&!/[ .]$/.test(x)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(x),'unsafe component '+x)
+           return n
+          }
+          function fileUnder(base,rel){
+           safeName(rel);const f=p.join(base,...rel.split('/'))
+           A(fs.lstatSync(f).isFile()&&!fs.lstatSync(f).isSymbolicLink(),'unsafe file '+rel)
+           A(fs.realpathSync(f).toLowerCase().startsWith(fs.realpathSync(base).toLowerCase()+p.sep),'escaped root '+rel)
+           return f
+          }
+          function copyRange(file,dst,offset,length){
+           A(Number.isSafeInteger(offset)&&Number.isSafeInteger(length)&&offset>=0&&length>0&&offset+length<=fs.statSync(file).size)
+           const src=fs.openSync(file,'r'),out=fs.openSync(dst,'wx'),buf=Buffer.allocUnsafe(1048576)
+           try{let at=offset,left=length;while(left){const n=fs.readSync(src,buf,0,Math.min(left,buf.length),at);A(n>0);A.equal(fs.writeSync(out,buf,0,n,null),n);at+=n;left-=n}}finally{fs.closeSync(src);fs.closeSync(out)}
+           A.equal(fs.statSync(dst).size,length)
+          }
+          function archiveEntries(text){
+           const sections=text.split(/^-{10,}\r?$/m);A.equal(sections.length,2,'unexpected 7zip list section count')
+           const seen=new Map()
+           for(const rec of sections[1].trim().split(/\r?\n\r?\n/)){
+            const fields=Object.create(null)
+            for(const line of rec.split(/\r?\n/)){const i=line.indexOf(' = ');if(i>=0){const k=line.slice(0,i);A(!Object.hasOwn(fields,k),'duplicate list field '+k);fields[k]=line.slice(i+3)}}
+            A(fields.Path,'missing archive member')
+            const name=safeName(fields.Path.replaceAll('\\','/')),key=name.toLowerCase()
+            A(!seen.has(key),'case collision '+name)
+            A(!fields['Symbolic Link']&&!fields['Hard Link']&&!fields['Alternate Stream']&&!fields['Reparse Point'],'linked member '+name)
+            A(fields.Encrypted==='-'||fields.Encrypted===undefined,'encrypted member '+name)
+            A(/^(?:0|[1-9]\d*)$/.test(fields.Size),'invalid listed size '+name)
+            const bytes=Number(fields.Size);A(Number.isSafeInteger(bytes))
+            seen.set(key,{name,bytes,dir:(fields.Attributes||'').startsWith('D')||fields.Folder==='+'})
+           }
+           A(seen.size>0,'empty archive');return seen
+          }
+          function archiveOuter(text,total){
+           const header=text.split(/^-{10,}\r?$/m)[0];A(/^Type = 7z\r?$/m.test(header),'not embedded 7z')
+           function field(n){const m=[...header.matchAll(new RegExp('^'+n+' = ([0-9]+)\\r?$','gm'))];A.equal(m.length,1,n);const v=Number(m[0][1]);A(Number.isSafeInteger(v));return v}
+           const offset=field('Offset'),length=field('Physical Size'),tail=field('Tail Size');A(offset>0&&length>0&&tail>0&&offset+length+tail===total,'embedded range mismatch')
+           return {offset,length,tail}
+          }
+          function requireFiles(list,expected,exclusive){
+           const keys=new Set()
+           for(const row of expected){const k=safeName(row.name).toLowerCase();A(!keys.has(k),'duplicate expected '+k);keys.add(k);const x=list.get(k);A(x&&!x.dir&&x.name===row.name,'missing/exact-case member '+row.name);if(row.bytes!==undefined)A.equal(x.bytes,row.bytes,'archive size '+row.name)}
+           if(exclusive)A.equal([...list.values()].filter(x=>!x.dir).length,keys.size,'unexpected archive file(s)')
+          }
+          function listTree(dir){
+           const rows=[],names=new Set(),base=fs.realpathSync(dir).toLowerCase()+p.sep
+           function walk(at){for(const e of fs.readdirSync(at,{withFileTypes:true})){
+            const f=p.join(at,e.name),rel=safeName(p.relative(dir,f).replaceAll('\\','/')),k=rel.toLowerCase();A(!names.has(k),'duplicate '+rel);names.add(k)
+            A(!e.isSymbolicLink(),'symlink '+rel);A(fs.realpathSync(f).toLowerCase().startsWith(base),'escaped inventory '+rel)
+            if(e.isDirectory())walk(f);else{A(e.isFile(),'non-file '+rel);rows.push({path:rel,bytes:fs.statSync(f).size,sha256:sha(f)})}
+           }}walk(dir);return rows.sort((a,b)=>a.path.localeCompare(b.path,'en'))
+          }
+          function noPrivate(n){A(!/^(?:work|notes|pack-private|\.git)(?:\/|$)|(?:^|\/)(?:pack-private|ci-cargo-home|pnpm-store|pnpm-cache|metadata-full|pr-evidence|\.git|\.npmrc|\.env(?:\.[^/]+)?|id_rsa|id_ed25519)(?:\/|$)|(?:^|\/)(?:takeover-final-report|pack-b42-|stage2-local-review)|\.(?:pfx|p12|key)$/i.test(n),'private/audit path '+n)}
+          function readRows(file=p.join(stage,'approved-66.json')){
+           A.equal(sha(file),'afd3bcb089e8583daaec90c4cea8a65f5c69efb520d5f547ab47684cdc92b9e5');const input=json(file)
+           A.equal(input.source,UP);A.equal(input.count,66);A.equal(input.files.length,66);A.equal(input.releaseAsset.bytes,219279120);A.equal(input.releaseAsset.sha256,'sha256:'+UP_SETUP)
+           A.equal(input.archiveExtractedManifestSHA,OLD_HASH);A.equal(input.files.reduce((s,r)=>s+r.bytes,0),54016157);A.equal(input.files.filter(r=>r.kind==='native-file').length,50)
+           const seen=new Set(),originSeen=new Map()
+           for(const row of input.files){safeName(row.path);safeName(row.sourceRel);A(row.source===UP&&row.target!==WIN&&row.path.startsWith('targets/'+row.target+'/')&&/^[a-f0-9]{64}$/.test(row.sha256)&&Number.isSafeInteger(row.bytes)&&row.bytes>0);A(!seen.has(row.path.toLowerCase()));seen.add(row.path.toLowerCase());const prior=originSeen.get(row.sourceRel.toLowerCase());if(prior)A(prior.sourceRel===row.sourceRel&&prior.bytes===row.bytes&&prior.sha256===row.sha256&&row.sourceRel.startsWith("ripgrep/"),"physical duplicate mismatch");else originSeen.set(row.sourceRel.toLowerCase(),row)}
+           A.equal(originSeen.size,63);return input
+          }
+          function run(label,args,accept=[0]){
+           const r=cp.spawnSync(seven,args,{windowsHide:true,maxBuffer:32*1024*1024,encoding:'utf8',timeout:180000});A.ifError(r.error)
+           for(const [k,text] of [['stdout',r.stdout],['stderr',r.stderr]]){const f=p.join(stage,label+'.'+k+'.log');fs.writeFileSync(f,text||'',{flag:'wx'});console.log(JSON.stringify({archiveTool:label,stream:k,exit:r.status,bytes:fs.statSync(f).size,sha256:sha(f)}))}
+           A(accept.includes(r.status),'archive tool '+label+' exit '+r.status+': '+r.stderr);return r.stdout
+          }
+          function verifiedSource(){
+           const git=(...xs)=>{const r=cp.spawnSync('git.exe',['-C',root,...xs],{windowsHide:true,encoding:'utf8'});A.ifError(r.error);A.equal(r.status,0,r.stderr);return r.stdout.trim()}
+           A.equal(git('rev-parse','HEAD'),SRC);A.equal(git('rev-parse','HEAD^{tree}'),TREE);A.equal(git('status','--porcelain','-uno'),'')
+           const fixed=readRows();same(git('ls-tree','HEAD','--',...fixed.scopedEqualTree.map(r=>r.split('\t')[1])).split(/\r?\n/),fixed.scopedEqualTree);return fixed
+          }
+          function logical(resources,expect){
+           const req=createRequire(p.join(root,'package.json')),art=req('./src/shared/remote-runtime/orcad-distribution/orcad-artifacts.ts'),pins=req('./src/shared/node-runtime/node-runtime-pin.ts')
+           req('./config/scripts/orcad-distribution/template/verify-packaged-orcad-template.cjs').verifyPackagedOrcadTemplate(resources)
+           const m=json(p.join(resources,'orcad-template/orcad-template.json')),targets=[...pins.ORCAD_TEMPLATE_TARGETS,...pins.COMPAT_SERVER_TARGETS];A.equal(targets.length,9);same(Object.keys(m.targets),targets);A.equal(Object.keys(m.commonSha256).length,300)
+           const out=[]
+           for(const [name,h] of Object.entries(m.commonSha256)){const rel=m.packagedCommonPaths?.[name]??'orcad-template/'+name;const f=fileUnder(resources,rel);A.equal(sha(f),h);out.push({path:name,sha256:h,bytes:fs.statSync(f).size})}
+           for(const [target,entry] of Object.entries(m.targets)){A(!entry.browserName,'unapproved browser');for(const [name,h] of Object.entries(entry.files)){
+            const rel=name===art.orcadTemplatePackagedRipgrep(m.schemaVersion,target,entry.packagedRipgrep)?name:'orcad-template/targets/'+target+'/'+name
+            const f=fileUnder(resources,rel);A.equal(sha(f),h);out.push({path:'targets/'+target+'/'+name,sha256:h,bytes:fs.statSync(f).size})
+           }}A.equal(out.length,381)
+           if(expect){const entries=new Map(expect.map(r=>[r.path,r]));A.equal(entries.size,381);for(const row of out){const ex=entries.get(row.path);A(ex,'unexpected logical '+row.path);A.equal(row.sha256,ex.sha256);A.equal(row.bytes,ex.bytes)}}
+           return out
+          }
+          async function compose(){
+           const pin=verifiedSource(),req=createRequire(p.join(root,'package.json')),art=req('./src/shared/remote-runtime/orcad-distribution/orcad-artifacts.ts'),pins=req('./src/shared/node-runtime/node-runtime-pin.ts')
+           const {verifyPackagedOrcadTemplate:verify}=req('./config/scripts/orcad-distribution/template/verify-packaged-orcad-template.cjs')
+           const {verifyNativeBinaryFormat}=req('./config/scripts/native-build/native-binary-format.mjs')
+           const {isOrcadNativeBinaryArtifact}=req('./src/shared/remote-runtime/orcad-distribution/orcad-standalone-artifacts.ts')
+           const {readPeMachine,PE_MACHINE}=req('./config/scripts/native-build/windows/windows-pe-machine.cjs')
+           const {findPostBaselineNodeApiNames}=req('./config/scripts/orcad-distribution/prebuilds/orcad-prebuild-slot-contents.mjs')
+           const {windowsProcessTreeAddonDefect}=await import(pathToFileURL(p.join(root,'config/scripts/native-build/windows/windows-process-tree-gyp-rebuild.mjs')).href)
+           const setup=p.join(stage,'upstream.exe'),inner=p.join(stage,'upstream-inner.7z'),extract=p.join(stage,'upstream-selected')
+           A.equal(fs.statSync(setup).size,219279120);A.equal(sha(setup),UP_SETUP);copyRange(setup,inner,188108,218668656);A.equal(sha(inner),'bd9b49cbe9519bf0a937adb3ce9f0bfa01da21598ad8170146634cc0830d502d')
+           const list=archiveEntries(run('upstream-inner-list',['l','-slt','-sccUTF-8',inner]))
+           const selected=[{name:'resources/orcad-template/orcad-template.json'},...new Map(pin.files.map(r=>[r.sourceRel,{name:'resources/'+r.sourceRel,bytes:r.bytes}])).values()]
+           requireFiles(list,selected,false);run('upstream-archive-crc',['t','-mmt=2',inner])
+           const includes=p.join(stage,'approved-upstream-members.txt');fs.writeFileSync(includes,selected.map(x=>x.name).join('\n')+'\n',{flag:'wx'})
+           fs.mkdirSync(extract);run('upstream-selected-extract',['x','-mmt=2','-scsUTF-8','-spd','-y','-o'+extract,inner,'-i@'+includes])
+           same(listTree(extract).map(r=>r.path),selected.map(r=>r.name))
+           const upRes=p.join(extract,'resources'),oldPath=fileUnder(upRes,'orcad-template/orcad-template.json');A.equal(sha(oldPath),OLD_HASH);const old=json(oldPath);A.equal(old.schemaVersion,5)
+           const out=p.join(root,'out'),dest=p.join(out,'orcad-template'),mf=p.join(dest,'orcad-template.json'),mine=json(mf)
+           verify(out,[WIN]);A.equal(mine.schemaVersion,3);same(Object.keys(mine.targets),[WIN]);A.equal(Object.keys(mine.commonSha256).length,300);A.equal(Object.keys(mine.targets[WIN].files).length,15);A.equal(json(p.join(dest,'out/package.json')).commit,SRC)
+           const targets=[...pins.ORCAD_TEMPLATE_TARGETS,...pins.COMPAT_SERVER_TARGETS];A.equal(targets.length,9);same(Object.keys(old.targets),targets)
+           const matrix=new Map(pin.files.map(r=>[r.path,r])),built=[]
+           for(const [name,h] of Object.entries(mine.commonSha256)){const f=fileUnder(dest,name);A.equal(sha(f),h);built.push({path:name,sha256:h,bytes:fs.statSync(f).size,source:SRC})}
+           for(const t of targets){const own=t===WIN,entry=own?mine.targets[t]:old.targets[t];A(!entry.browserName);same(Object.keys(entry.files),art.orcadTemplateTargetFilenames(t));const files={}
+            for(const [name,h] of Object.entries(entry.files)){const rel='targets/'+t+'/'+name;let f
+             if(own){f=fileUnder(dest,rel);built.push({path:rel,sha256:h,bytes:fs.statSync(f).size,source:SRC})}
+             else{const r=matrix.get(rel);A(r&&r.target===t&&r.sha256===h,'unapproved upstream '+rel)
+              const mapped=name===art.orcadTemplatePackagedRipgrep(old.schemaVersion,t,entry.packagedRipgrep)?name:'orcad-template/'+rel;A.equal(r.sourceRel,mapped)
+              const from=fileUnder(upRes,mapped);A.equal(fs.statSync(from).size,r.bytes);A.equal(sha(from),r.sha256)
+              f=p.join(dest,...safeName(rel).split('/'));fs.mkdirSync(p.dirname(f),{recursive:true});fs.copyFileSync(from,f,fs.constants.COPYFILE_EXCL);matrix.delete(rel)
+             }
+             A.equal(sha(f),h);files[name]=h;if(name.startsWith('.'))continue
+             const [platform,arch,libc]=t.split('-'),bytes=fs.readFileSync(f)
+             if(isOrcadNativeBinaryArtifact(name)||name.endsWith('.exe'))verifyNativeBinaryFormat(bytes,platform,arch,libc?{libc:libc==='glibc217'?'glibc':libc}:{})
+             if(platform==='win32'){A.equal(readPeMachine(f),PE_MACHINE[arch]);if(name.endsWith('.node')||name.endsWith('.dll'))A(bytes.readUInt16LE(bytes.readUInt32LE(60)+22)&0x2000)}
+             if(platform==='linux'){A.equal(bytes.readUInt32BE(0),0x7f454c46);A.equal(bytes[4],2);A.equal(bytes[5],1);A.equal(bytes.readUInt16LE(18),arch==='x64'?62:183);if(name.endsWith('.node'))A.equal(bytes.readUInt16LE(16),3)}
+             if(platform==='darwin'&&name.endsWith('.node')){A.equal(bytes.readUInt32LE(0),0xfeedfacf);A.equal(bytes.readUInt32LE(4),arch==='x64'?0x1000007:0x100000c);A([6,8].includes(bytes.readUInt32LE(12)))}
+             if(name.endsWith('.node')&&(name.includes('node-pty/')||t==='linux-x64-glibc217'))A.deepEqual(findPostBaselineNodeApiNames(bytes),[])
+             if(name==='windows-process-tree.node')A.equal(windowsProcessTreeAddonDefect(f,arch),null)
+            }mine.targets[t]={files}
+           }
+           A.equal(matrix.size,0);A.equal(built.length,315);fs.writeFileSync(mf,JSON.stringify(mine,null,2)+'\n')
+           logical(out,[...built,...pin.files]);req('./config/dark-build-switches.cjs').assertNotDarkBuild([dest]);req('./config/scripts/orcad-distribution/template/packaged-orcad-template.cjs').assertOrcadTemplateBuilt(root,{...process.env,ORCA_REQUIRE_ORCAD_TEMPLATE:'1'})
+           const evidence={source:SRC,sourceTree:TREE,upstream:UP,upstreamSetup:UP_SETUP,manifest:sha(mf),targets,generated:315,external:66,otherTargetRuntimeExecuted:false,rows:[...built,...pin.files]}
+           fs.writeFileSync(p.join(stage,'composition.json'),JSON.stringify(evidence,null,2),{flag:'wx'});console.log('FULL_COMPOSITION '+JSON.stringify({...evidence,rows:undefined}));for(let i=0;i<evidence.rows.length;i+=20)console.log('COMPOSITION_ROWS '+JSON.stringify(evidence.rows.slice(i,i+20)))
+          }
+          function preflight(){
+           const req=createRequire(p.join(root,'package.json')),native=req('./config/packaged-runtime-node-modules.cjs'),rip=req('./config/bundled-ripgrep-resources.cjs'),arch=req('./config/windows-package-architecture.cjs'),dark=req('./config/dark-build-switches.cjs')
+           const gates=[
+           ['dark',()=>dark.assertNotDarkBuild(['out/main','out/mobile-web','out/orcad-template'].map(x=>p.join(root,x)),process.env)],
+           ['arch',()=>arch.validateWindowsPackageArchitecture('win32','x64',process.env)],
+           ['native',()=>native.assertPackagedNativeVariantsInstalled('win32','x64')],
+           ['ripgrep',()=>rip.assertBundledRipgrepInstalled(root)],
+           ['host',()=>native.assertProcessHostOutputBuilt()],
+           ['mobile',()=>req('./config/scripts/desktop-distribution/runtime-verification/verify-packaged-mobile-web-bundle.cjs').assertMobileWebBundleBuilt(p.join(root,'out/mobile-web'))],
+           ['template',()=>req('./config/scripts/orcad-distribution/template/packaged-orcad-template.cjs').assertOrcadTemplateBuilt(root,{...process.env,ORCA_REQUIRE_ORCAD_TEMPLATE:'1'})]]
+           A.equal(process.env.ORCA_REQUIRE_ORCAD_TEMPLATE,'1');for(const [name,f] of gates){f();console.log('ORIGINAL_PREFLIGHT '+name+' exit=0')}
+           const cfg=req('./config/electron-builder.config.cjs');A.equal(cfg.publish,null)
+           for(const rule of cfg.win.extraResources??[]){A(typeof rule==='object'&&typeof rule.from==='string');const f=p.resolve(root,rule.from.replaceAll('$'+'{arch}','x64'));A(fs.existsSync(f),'missing Windows resource '+rule.from)}
+           console.log('ORIGINAL_PREFLIGHT '+gates.length+'/7')
+          }
+          function inventory(){
+           const app=p.join(stage,'pack','win-unpacked'),r=p.join(app,'resources'),req=createRequire(p.join(root,'package.json')),comp=json(p.join(stage,'composition.json'))
+           A.equal(comp.source,SRC);A.equal(comp.generated,315);A.equal(comp.external,66);logical(r,comp.rows)
+           const asar=req('@electron/asar'),ap=fileUnder(r,'app.asar'),names=asar.listPackage(ap).map(n=>n.replaceAll('\\','/').replace(/^\//,''))
+           for(const n of names){safeName(n);noPrivate(n)}const pkg=JSON.parse(asar.extractFile(ap,'package.json').toString());A.equal(pkg.version,'1.4.291');A.equal(pkg.main,'./out/main/index.js');A(names.includes('out/main/index.js')&&names.includes('out/renderer/index.html'))
+           const files=listTree(app);for(const row of files){noPrivate(row.path);if(/\.(?:pem|key)$/i.test(row.path)&&row.bytes<1048576)A(!/-----BEGIN (?:ENCRYPTED |RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(fs.readFileSync(fileUnder(app,row.path),'utf8')))}
+           for(const name of ['Orca.exe','resources/app.asar','resources/bin/orca.exe','resources/bin/orca-terminal-host.exe','resources/bin/orca-sidecar.exe','resources/bin/orca-agent-hook.exe','resources/orcad-template/orcad-template.json'])A(files.some(r=>r.path===name),'missing core '+name)
+           A(!files.some(r=>r.path.toLowerCase()==='resources/elevate.exe'),'unexpected pre-NSIS elevator')
+           fs.writeFileSync(p.join(stage,'pack-inventory.json'),JSON.stringify({files,asarPaths:names,source:SRC,sourceTree:TREE}),{flag:'wx'})
+           console.log('REAL_PACK_INVENTORY '+JSON.stringify({source:SRC,files:files.length,bytes:files.reduce((a,b)=>a+b.bytes,0),asar:names.length,logical:381,inventorySHA256:sha(p.join(stage,'pack-inventory.json'))}));for(let i=0;i<files.length;i+=30)console.log('PACK_FILE_HASHES '+JSON.stringify(files.slice(i,i+30)))
+          }
+          function verifyInstaller(){
+           const app=p.join(stage,'pack','win-unpacked'),setup=p.join(stage,'installer','orca-windows-setup.exe'),extract=p.join(stage,'installer-extract'),inner=p.join(stage,'new-inner.7z'),inv=json(p.join(stage,'pack-inventory.json')),comp=json(p.join(stage,'composition.json'))
+           A.equal(inv.source,SRC);A.equal(inv.sourceTree,TREE);A(fs.statSync(setup).size>100000000)
+           const setupHash=sha(setup),total=fs.statSync(setup).size,range=archiveOuter(run('new-outer-list',['l','-slt','-sccUTF-8',setup],[0,1]),total);copyRange(setup,inner,range.offset,range.length)
+           const expected=[...inv.files,{path:'resources/elevate.exe',bytes:107520,sha256:ELEVATE_HASH}],now=listTree(app);same(now.map(r=>r.path),expected.map(r=>r.path))
+           const exp=new Map(expected.map(r=>[r.path,r]));A.equal(exp.size,expected.length)
+           for(const row of now){const x=exp.get(row.path);A.equal(row.bytes,x.bytes);A.equal(row.sha256,x.sha256)}
+           requireFiles(archiveEntries(run('new-inner-list',['l','-slt','-sccUTF-8',inner])),expected.map(r=>({name:r.path,bytes:r.bytes})),true);run('new-inner-crc',['t','-mmt=2',inner])
+           fs.mkdirSync(extract);run('new-inner-extract',['x','-mmt=2','-y','-o'+extract,inner])
+           const got=listTree(extract);same(got.map(r=>r.path),expected.map(r=>r.path))
+           for(const row of got){noPrivate(row.path);const x=exp.get(row.path);A.equal(row.bytes,x.bytes);A.equal(row.sha256,x.sha256)}
+           logical(p.join(extract,'resources'),comp.rows)
+           const req=createRequire(p.join(root,'package.json')),names=req('@electron/asar').listPackage(p.join(extract,'resources/app.asar')).map(n=>n.replaceAll('\\','/').replace(/^\//,''))
+           A.deepEqual(names,inv.asarPaths);A.equal(sha(setup),setupHash)
+           const result={source:SRC,sourceTree:TREE,sha256:setupHash,bytes:total,innerSHA256:sha(inner),...range,files:got.length,exactFileHashes:true,logical381:true,asar:names.length,installerExecuted:false,realInstallAccepted:false,otherTargetRuntimeExecuted:false,signed:false,published:false,artifactUploaded:false}
+           fs.writeFileSync(p.join(stage,'setup-result.json'),JSON.stringify(result),{flag:'wx'});console.log('INSTALLER_INTEGRITY '+JSON.stringify(result))
+          }
+          module.exports={safeName,archiveEntries,archiveOuter,requireFiles,readRows,listTree,copyRange}
+          if(require.main===module)(async()=>{if(mode==='compose')await compose();else if(mode==='preflight')preflight();else if(mode==='inventory')inventory();else if(mode==='verify')verifyInstaller();else throw Error('unknown mode')})().catch(e=>{console.error(e);process.exitCode=1})
+          '@
+          [IO.File]::WriteAllText($qualification,($qualificationText.Replace("`r`n","`n")+[char]10),$utf8)
+          RequireHash $qualification 'b72449922c259480100b798d8fd4cccea1e70a12f3de49a7e3a0409ff2dce1fa'
+          # The original review file is embedded as exact bytes, not regenerated or republished.
+          $approved66=Join-Path $stage2 'approved-66.json'
+          $input64=@'
+          ew0KICAic2NvcGUiOiAiVW5jaGFuZ2VkIHRoaXJkLXBhcnR5IHRhcmdldHMgb25seTsgTk9UIGxvY2FsbHkgcmVidWlsdCBvciBh
+          dXRob3JpemVkIGZvciBuZXcgZG93bmxvYWQvc2lnbmluZyIsDQogICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTVi
+          Nzg3YTFiZmExZTI4MTA1NiIsDQogICJ1cHN0cmVhbVNvdXJjZVRyZWUiOiAiZTVlZGNiODUwMDcxODlmMjU3NDMxMzNmMGRkYmI4
+          YTUwM2EyYjg3NCIsDQogICJyZWxlYXNlQXNzZXQiOiB7DQogICAgImlkIjogODM1NjQyNDYwLA0KICAgICJzaGEyNTYiOiAic2hh
+          MjU2OjQxODhjMTdkYzExZjZkMmY4NWYxM2U5ZDg4Y2M2YmI5OTQxOWIzYzlmZDk2MjAzNzViYzdiOTRkZTQ5MmI2MDUiLA0KICAg
+          ICJieXRlcyI6IDIxOTI3OTEyMCwNCiAgICAib2ZmaWNpYWxUYWdTaWduZWQiOiBmYWxzZSwNCiAgICAib2ZmaWNpYWxDaVJ1biI6
+          IDQ3NDg4OTY4Mjk0LA0KICAgICJ3b3JrZmxvd1BvbGljeVNIQSI6ICIwMTMwNDlkYTAwYjI2NmI5ZTAyZTMxYWFjMTc1YzgzZWFk
+          NDQ3ZTNjIiwNCiAgICAiZ2l0aHViQXR0ZXN0YXRpb25zIjogIjQwNCINCiAgfSwNCiAgInNpZ25lZEluc3RhbGxlckVtYmVkZGVk
+          QXJjaGl2ZSI6IHsNCiAgICAib2Zmc2V0IjogMTg4MTA4LA0KICAgICJieXRlcyI6IDIxODY2ODY1NiwNCiAgICAic2hhMjU2Ijog
+          ImJkOWI0OWNiZTk1MTliZjBhOTM3YWRiM2NlOWYwYmZhMDFkYTIxNTk4YWQ4MTcwMTQ2NjM0Y2MwODMwZDUwMmQiDQogIH0sDQog
+          ICJhcmNoaXZlRXh0cmFjdGVkTWFuaWZlc3RTSEEiOiAiNTA1ZTM0ZTlmYjhmZTVmMzQyOTNhOGNiZTA4Yzk5NmNiZjJiOTdjNTI2
+          M2NiNjY2ZDhlNjYyZjE0ZTdjYjM0ZSIsDQogICJzY29wZWRFcXVhbFRyZWUiOiBbDQogICAgIjA0MDAwMCB0cmVlIDI5YTg3YTk3
+          NjU1NGM1YmI4MzYxNDAyZDUzZTE4MTgyM2UxNTc4ZWVcdC5naXRodWIiLA0KICAgICIxMDA2NDQgYmxvYiAxYzk5Y2YwZTgwOTM1
+          ZGM3OWE3MjZiNDNmYjFhOWRlMzZlMDdhZDQ2XHRjb25maWcvLmJ1bi12ZXJzaW9uIiwNCiAgICAiMTAwNjQ0IGJsb2IgYTY2Mzgx
+          ZGUyZDllYmEzNzI1OTYxZjQ3NzhhYmMwZmJjM2U0NWZkZVx0Y29uZmlnL2J1bmRsZWQtcmlwZ3JlcC1yZXNvdXJjZXMuY2pzIiwN
+          CiAgICAiMDQwMDAwIHRyZWUgYWEzNjJkM2E5Y2RlZTIwOGMyMzgyMjkzNmFhZDRmYzgyMjQwOWEwYVx0Y29uZmlnL3BhdGNoZXMi
+          LA0KICAgICIxMDA2NDQgYmxvYiAwYTliYmE0ZjBiOGVhYjBlMGYzYjgwNDNjY2NhYTI0YzNlZGZiYzlhXHRjb25maWcvcG5wbWZp
+          bGUuY2pzIiwNCiAgICAiMDQwMDAwIHRyZWUgMjZiODdkYWI0OGVkZTgwYWZjNzAxOGZhODFkMTUxODQ1ZDMxMjM3Ylx0Y29uZmln
+          L3NjcmlwdHMvbmF0aXZlLWJ1aWxkIiwNCiAgICAiMDQwMDAwIHRyZWUgM2QxY2ZkMWMwYmUzYTEzMTFmNTc3OGNhNzI0NDU1NGU3
+          MTQ5ZDUwY1x0Y29uZmlnL3NjcmlwdHMvbm9kZS1zZXJ2ZXIiLA0KICAgICIwNDAwMDAgdHJlZSA1NDYzNWIwMGExMTJlMTk1NDVj
+          MGVlZDQ3ZTE4NDFiZDI5OThhMzAwXHRjb25maWcvc2NyaXB0cy9vcmNhZC1kaXN0cmlidXRpb24iLA0KICAgICIxMDA2NDQgYmxv
+          YiBmMzBiZmY4Nzk2N2NhMzQ1M2ZkNzFjZmQxOWFkNjJhZTk0YTA2Yjk5XHRjb25maWcvd2luZG93cy1wYWNrYWdlLWFyY2hpdGVj
+          dHVyZS5janMiLA0KICAgICIwNDAwMDAgdHJlZSA4MWZiZGI2OTFkNzUxOWFhN2YwYzk4NDQyMmI4NzJmMzQ0YjIyNWQxXHRuYXRp
+          dmUvam91cm5hbC1maWxlLWxvY2siLA0KICAgICIwNDAwMDAgdHJlZSBjNjk4Y2FhYjliMzY1YmYxN2E5NDIyNDMzNjY2MDZmMDgy
+          NWVkNTc1XHRuYXRpdmUvcHJvdmlkZXItZXhlYyIsDQogICAgIjA0MDAwMCB0cmVlIGVlZmQyNzI5NzNmYWE5NTI3NzgwMmJiOWZk
+          ZDA4MmM3MzA1ZjgzZGRcdG5hdGl2ZS93aW5kb3dzLWNsaS1sYXVuY2hlciIsDQogICAgIjA0MDAwMCB0cmVlIDg1NTI4MzFhZmVm
+          YTI4ZjM5MWQ3N2RhM2IwY2Y1MTI0ZmZmNDk0MTFcdG5hdGl2ZS93aW5kb3dzLXNlY3VyaXR5IiwNCiAgICAiMTAwNjQ0IGJsb2Ig
+          MDJlNWQxMDQzZTM5MDYxM2I3NDRiODc0YzdmZjcyN2IyMGEwZDQ0ZFx0cGFja2FnZS5qc29uIiwNCiAgICAiMTAwNjQ0IGJsb2Ig
+          OTM4ZjliNzExYTc2NTI0OTk0ZTYxODg5NGZmZDFhMzIzZGJjYzMxNlx0cG5wbS1sb2NrLnlhbWwiLA0KICAgICIxMDA2NDQgYmxv
+          YiA1NmU3NzA2Mzc2ODc5OTIzYTgzZjk1ZGQzZTcxMzQzYmRhYzgzNTJhXHRwbnBtLXdvcmtzcGFjZS55YW1sIiwNCiAgICAiMTAw
+          NjQ0IGJsb2IgZDczYzQwZjRhZjNiODA4OGI5MzVjYWI0YmViNDQ4NDk2MDMxMDk2Ylx0cmVzb3VyY2VzL2J1aWxkL2ljb24uaWNv
+          IiwNCiAgICAiMDQwMDAwIHRyZWUgZGY4NjE2OThjODQzMTE5NjgyZWM5ZDU1ZWMwZDZjZGFhOTFiMGIxOFx0c3JjL21haW4vb3Jj
+          YWQvYXJ0aWZhY3Qtc2xvdHMiLA0KICAgICIwNDAwMDAgdHJlZSA0ODkyOGI5OWUzMTRhZTI5NzdmOWY2MWMyYjljMTE5ODQxY2I2
+          YTg5XHRzcmMvcGFja2FnZXMvcHJvY2Vzcy1ob3N0IiwNCiAgICAiMDQwMDAwIHRyZWUgMGFlYTZjMjAwNzk0YTE2ZDg0NjQwYzdm
+          Nzg0MDE4YjM5OGYzZmY3ZVx0c3JjL3NoYXJlZC9ub2RlLXJ1bnRpbWUiLA0KICAgICIwNDAwMDAgdHJlZSBiMTNhY2U3N2UyMmVk
+          MDY5ZTJlYjcwODk0Zjg0MzY2MTViYmUxNmZmXHRzcmMvc2hhcmVkL3JlbW90ZS1ydW50aW1lL29yY2FkLWRpc3RyaWJ1dGlvbiIN
+          CiAgXSwNCiAgImNvdW50IjogNjYsDQogICJmaWxlcyI6IFsNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2Rhcndpbi1h
+          cm02NC8uc2VydmVyLXRhcmdldCIsDQogICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUy
+          ODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL2Rhcndpbi1hcm02NC8uc2VydmVyLXRh
+          cmdldCIsDQogICAgICAic2hhMjU2IjogIjhkODgxODU2YjllOWEyOTkxNzk0YTZjYjkxNTk5YmRkYzIyN2RiODY3YTNmZjUwNDAy
+          NDM4YzNkNWEwMmNiNTciLA0KICAgICAgImJ5dGVzIjogMTMsDQogICAgICAidGFyZ2V0IjogImRhcndpbi1hcm02NCIsDQogICAg
+          ICAia2luZCI6ICJ0YXJnZXQtbWFya2VyIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9kYXJ3aW4tYXJt
+          NjQvLnJ1bnRpbWUtbm9kZSIsDQogICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEw
+          NTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL2Rhcndpbi1hcm02NC8ucnVudGltZS1ub2Rl
+          IiwNCiAgICAgICJzaGEyNTYiOiAiOTI0Y2MwNzE4MzI2Zjk5ZmE5NWQ2NmM2MDAzYjQ4ZmUzNGY3M2NkMzZhZGQyMmJmOTJiN2Zl
+          YzEyMzljZTlmMyIsDQogICAgICAiYnl0ZXMiOiA2NSwNCiAgICAgICJ0YXJnZXQiOiAiZGFyd2luLWFybTY0IiwNCiAgICAgICJr
+          aW5kIjogInBpbm5lZC1ydW50aW1lLW1hcmtlciINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvZGFyd2lu
+          LWFybTY0L25vZGVfbW9kdWxlcy9AcGFyY2VsL3dhdGNoZXIvd2F0Y2hlci5ub2RlIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZj
+          MTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3Rh
+          cmdldHMvZGFyd2luLWFybTY0L25vZGVfbW9kdWxlcy9AcGFyY2VsL3dhdGNoZXIvd2F0Y2hlci5ub2RlIiwNCiAgICAgICJzaGEy
+          NTYiOiAiYWI4YmMzZDg5NDEzYWI2OGRkY2E4OTRiOWIwYTIxN2M5MjA5ZGFjZTExYTIwNTZmMjk5ZDE0NGZiYTM4ZjIzMCIsDQog
+          ICAgICAiYnl0ZXMiOiAzMjYxMTIsDQogICAgICAidGFyZ2V0IjogImRhcndpbi1hcm02NCIsDQogICAgICAia2luZCI6ICJuYXRp
+          dmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvZGFyd2luLWFybTY0L25vZGVfbW9kdWxlcy9u
+          b2RlLXB0eS9idWlsZC9SZWxlYXNlL2pvdXJuYWwtZmlsZS1sb2NrIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4
+          NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvZGFy
+          d2luLWFybTY0L25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL2pvdXJuYWwtZmlsZS1sb2NrIiwNCiAgICAgICJz
+          aGEyNTYiOiAiMjQyMjhlMDZjZDlkMjM2ZDczOWE3MGExM2VhN2NlMWQwNTUxYjhjZGM2ZDQxYjZmMDFiODkyYjJkYjJmMzlhOCIs
+          DQogICAgICAiYnl0ZXMiOiAzNDQwMCwNCiAgICAgICJ0YXJnZXQiOiAiZGFyd2luLWFybTY0IiwNCiAgICAgICJraW5kIjogIm5h
+          dGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9kYXJ3aW4tYXJtNjQvbm9kZV9tb2R1bGVz
+          L25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvcHR5Lm5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUx
+          NWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9kYXJ3aW4tYXJt
+          NjQvbm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvcHR5Lm5vZGUiLA0KICAgICAgInNoYTI1NiI6ICI4NDk4OTJj
+          ZWUyMGFlM2I5ODg3MmQ2NTIyNmQ2YmEzOTc3M2RhM2E3MjIwZWU5Yjk1Y2NlMmNjNjY1NTc1ODA0IiwNCiAgICAgICJieXRlcyI6
+          IDEzNDAwOCwNCiAgICAgICJ0YXJnZXQiOiAiZGFyd2luLWFybTY0IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAg
+          IH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9kYXJ3aW4tYXJtNjQvbm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxk
+          L1JlbGVhc2Uvc3Bhd24taGVscGVyIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmEx
+          ZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvZGFyd2luLWFybTY0L25vZGVfbW9k
+          dWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL3NwYXduLWhlbHBlciIsDQogICAgICAic2hhMjU2IjogIjE2NmFkYjQ1NDE1OTFl
+          NWMzN2YwOGM0YzZiZTAwYzNhNGZkMjRhNTYwYTM4YWE4NjE4Y2U0N2EzY2VjNzk1MjMiLA0KICAgICAgImJ5dGVzIjogNTA1OTIs
+          DQogICAgICAidGFyZ2V0IjogImRhcndpbi1hcm02NCIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAg
+          IHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvZGFyd2luLWFybTY0L3JpcGdyZXAvZGFyd2luLWFybTY0L3JnIiwNCiAgICAgICJz
+          b3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogInJp
+          cGdyZXAvZGFyd2luLWFybTY0L3JnIiwNCiAgICAgICJzaGEyNTYiOiAiNmVmNDAzNDZiZjMxZmNjZTc5ZDk2MTRjNzc0NWMxOTg1
+          NDI5MjVhMGM3ZDQ5MTFlMWZmZTc5NGM1MzM5MmFjMSIsDQogICAgICAiYnl0ZXMiOiA0NTI4NTEyLA0KICAgICAgInRhcmdldCI6
+          ICJkYXJ3aW4tYXJtNjQiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6
+          ICJ0YXJnZXRzL2Rhcndpbi1hcm02NC9iaW4vb3JjYS1wcm92aWRlci1leGVjIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2
+          ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3Rhcmdl
+          dHMvZGFyd2luLWFybTY0L2Jpbi9vcmNhLXByb3ZpZGVyLWV4ZWMiLA0KICAgICAgInNoYTI1NiI6ICJiNjMzNzQyODY3YzliMGE1
+          ZDE3Y2I4YTA0ZTZhNmMyMmI1MDMwZGY2MGZjZmY2MGEwNDdlMDcwY2I1YjkzYjVhIiwNCiAgICAgICJieXRlcyI6IDcwMjU2LA0K
+          ICAgICAgInRhcmdldCI6ICJkYXJ3aW4tYXJtNjQiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwNCiAgICB7
+          DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2Rhcndpbi14NjQvLnNlcnZlci10YXJnZXQiLA0KICAgICAgInNvdXJjZSI6ICI5OGJi
+          NmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUv
+          dGFyZ2V0cy9kYXJ3aW4teDY0Ly5zZXJ2ZXItdGFyZ2V0IiwNCiAgICAgICJzaGEyNTYiOiAiMmM1YWNlMmQ0M2FkMWY3NjcyZWQ3
+          ZDExM2NjZjcyYjgzMWVhNDY4ZmE2NTljY2ExNTkyZDkwMWM3MDY2ZTVlYyIsDQogICAgICAiYnl0ZXMiOiAxMSwNCiAgICAgICJ0
+          YXJnZXQiOiAiZGFyd2luLXg2NCIsDQogICAgICAia2luZCI6ICJ0YXJnZXQtbWFya2VyIg0KICAgIH0sDQogICAgew0KICAgICAg
+          InBhdGgiOiAidGFyZ2V0cy9kYXJ3aW4teDY0Ly5ydW50aW1lLW5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlm
+          Mjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9k
+          YXJ3aW4teDY0Ly5ydW50aW1lLW5vZGUiLA0KICAgICAgInNoYTI1NiI6ICI0ODZhZTA1NDk4OGMyZWJmNTFkYjI3NWUyOTcyZDYx
+          MmRkZTMyYjkxYmM4OGQwNmNhMjEyZGU5OTQ4NzUyOTQ1IiwNCiAgICAgICJieXRlcyI6IDY1LA0KICAgICAgInRhcmdldCI6ICJk
+          YXJ3aW4teDY0IiwNCiAgICAgICJraW5kIjogInBpbm5lZC1ydW50aW1lLW1hcmtlciINCiAgICB9LA0KICAgIHsNCiAgICAgICJw
+          YXRoIjogInRhcmdldHMvZGFyd2luLXg2NC9ub2RlX21vZHVsZXMvQHBhcmNlbC93YXRjaGVyL3dhdGNoZXIubm9kZSIsDQogICAg
+          ICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6
+          ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL2Rhcndpbi14NjQvbm9kZV9tb2R1bGVzL0BwYXJjZWwvd2F0Y2hlci93YXRjaGVyLm5v
+          ZGUiLA0KICAgICAgInNoYTI1NiI6ICI2MGMwOTg4ODZmNjc4MDFmMjc2NDRkNjBjZmU1NzIwMWY1YjhjY2E2N2MxODk3NDA3MzQ5
+          YjA0NTRhODA2ZWZmIiwNCiAgICAgICJieXRlcyI6IDMyOTg4OCwNCiAgICAgICJ0YXJnZXQiOiAiZGFyd2luLXg2NCIsDQogICAg
+          ICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvZGFyd2luLXg2NC9u
+          b2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9qb3VybmFsLWZpbGUtbG9jayIsDQogICAgICAic291cmNlIjogIjk4
+          YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0
+          ZS90YXJnZXRzL2Rhcndpbi14NjQvbm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2Uvam91cm5hbC1maWxlLWxvY2si
+          LA0KICAgICAgInNoYTI1NiI6ICIxZDQ0MGFmMDA4Y2MxNzdlMTNjYWJiYTY2MWNlOTY5OThmNWUwZWFmNjZlZTRjM2U2ZDEzMWM0
+          YmRjZWVlY2QxIiwNCiAgICAgICJieXRlcyI6IDk0NDgsDQogICAgICAidGFyZ2V0IjogImRhcndpbi14NjQiLA0KICAgICAgImtp
+          bmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2Rhcndpbi14NjQvbm9kZV9t
+          b2R1bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvcHR5Lm5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0
+          NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9kYXJ3
+          aW4teDY0L25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL3B0eS5ub2RlIiwNCiAgICAgICJzaGEyNTYiOiAiY2Q1
+          YjlmMzNhMjY1M2IzMWMwNmRhYWQyYzkxN2I0ZDE4NjgxMTMwMDA0OTJkZmYxNzdjMDBmMzMxOTc3NTM4MyIsDQogICAgICAiYnl0
+          ZXMiOiA5NzYxNiwNCiAgICAgICJ0YXJnZXQiOiAiZGFyd2luLXg2NCIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAg
+          ICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvZGFyd2luLXg2NC9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQv
+          UmVsZWFzZS9zcGF3bi1oZWxwZXIiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFl
+          MjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9kYXJ3aW4teDY0L25vZGVfbW9kdWxl
+          cy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL3NwYXduLWhlbHBlciIsDQogICAgICAic2hhMjU2IjogImE3YTg3MTMzNzEzOWY2YjQ3
+          MTg0YWM4YTljYTkyMGJmOWFiNTczYWE0OWQ5NGUyMzBhNTZmMTJhMGY1YzE0NzUiLA0KICAgICAgImJ5dGVzIjogOTM0NCwNCiAg
+          ICAgICJ0YXJnZXQiOiAiZGFyd2luLXg2NCIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAg
+          ICAgICJwYXRoIjogInRhcmdldHMvZGFyd2luLXg2NC9yaXBncmVwL2Rhcndpbi14NjQvcmciLA0KICAgICAgInNvdXJjZSI6ICI5
+          OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAicmlwZ3JlcC9kYXJ3
+          aW4teDY0L3JnIiwNCiAgICAgICJzaGEyNTYiOiAiZjk5OTQ5NTk4MGE1ZTZmMWU3ZDI2NDYxZWY1NzY4YjQwMTNhNjJkZjYxMGVk
+          N2Q3N2E4YjJkZTI0N2E1YjIyOCIsDQogICAgICAiYnl0ZXMiOiA0NzQyNjc2LA0KICAgICAgInRhcmdldCI6ICJkYXJ3aW4teDY0
+          IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9kYXJ3
+          aW4teDY0L2Jpbi9vcmNhLXByb3ZpZGVyLWV4ZWMiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3
+          ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9kYXJ3aW4teDY0L2Jp
+          bi9vcmNhLXByb3ZpZGVyLWV4ZWMiLA0KICAgICAgInNoYTI1NiI6ICI1ZWMyNjVjOWM3OTY0YWYyMWEwZDk2YTM3MTRmMWYyMGQy
+          MWQ2NmE4NGJkZjQ0NmIwM2QxZWI1NGRlM2VkMzU2IiwNCiAgICAgICJieXRlcyI6IDM2ODY0LA0KICAgICAgInRhcmdldCI6ICJk
+          YXJ3aW4teDY0IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFy
+          Z2V0cy9saW51eC1hcm02NC1nbGliYy8uc2VydmVyLXRhcmdldCIsDQogICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0
+          OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL2xpbnV4
+          LWFybTY0LWdsaWJjLy5zZXJ2ZXItdGFyZ2V0IiwNCiAgICAgICJzaGEyNTYiOiAiNzFmZGQwMDJlOGEwOTk2MzUyM2E3MmZhMWY2
+          MTFlYzA2ZjQ1NGMzMzUyNTEzMGIwYTQwNGYwODlhMTAwYjE1OCIsDQogICAgICAiYnl0ZXMiOiAxOCwNCiAgICAgICJ0YXJnZXQi
+          OiAibGludXgtYXJtNjQtZ2xpYmMiLA0KICAgICAgImtpbmQiOiAidGFyZ2V0LW1hcmtlciINCiAgICB9LA0KICAgIHsNCiAgICAg
+          ICJwYXRoIjogInRhcmdldHMvbGludXgtYXJtNjQtZ2xpYmMvLnJ1bnRpbWUtbm9kZSIsDQogICAgICAic291cmNlIjogIjk4YmI2
+          YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90
+          YXJnZXRzL2xpbnV4LWFybTY0LWdsaWJjLy5ydW50aW1lLW5vZGUiLA0KICAgICAgInNoYTI1NiI6ICI2OTNmYjc5MzQ0NzJmMWU4
+          MjMwOTdlOTY1MjczOGViYmU4NDNkY2M5MDI1MjU4N2Q1YzBkZjk5YmEzNmY4ZmM3IiwNCiAgICAgICJieXRlcyI6IDY1LA0KICAg
+          ICAgInRhcmdldCI6ICJsaW51eC1hcm02NC1nbGliYyIsDQogICAgICAia2luZCI6ICJwaW5uZWQtcnVudGltZS1tYXJrZXIiDQog
+          ICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LWFybTY0LWdsaWJjL25vZGVfbW9kdWxlcy9AcGFyY2Vs
+          L3dhdGNoZXIvd2F0Y2hlci5ub2RlIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmEx
+          ZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgtYXJtNjQtZ2xpYmMvbm9k
+          ZV9tb2R1bGVzL0BwYXJjZWwvd2F0Y2hlci93YXRjaGVyLm5vZGUiLA0KICAgICAgInNoYTI1NiI6ICI3YzA1ZWExNmZlNWQ5ODNj
+          NGJhYjdiMzlhYmUwN2MzNjIyYmZiYzdhY2RiY2U5YzgxNmE2ZDE5MzZkODU1MjIyIiwNCiAgICAgICJieXRlcyI6IDQ2OTk3NiwN
+          CiAgICAgICJ0YXJnZXQiOiAibGludXgtYXJtNjQtZ2xpYmMiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwN
+          CiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LWFybTY0LWdsaWJjL25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWls
+          ZC9SZWxlYXNlL2pvdXJuYWwtZmlsZS1sb2NrIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3
+          YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgtYXJtNjQtZ2xp
+          YmMvbm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2Uvam91cm5hbC1maWxlLWxvY2siLA0KICAgICAgInNoYTI1NiI6
+          ICIwNzk2NzhhMjU1OWVmOTdjYmFhN2NiNTM2NjA1NzIzNmNkNWI3NDQzNjJjYWIzYmIyODYwMDBjMjRlMDMwMjEyIiwNCiAgICAg
+          ICJieXRlcyI6IDIwOTMyOCwNCiAgICAgICJ0YXJnZXQiOiAibGludXgtYXJtNjQtZ2xpYmMiLA0KICAgICAgImtpbmQiOiAibmF0
+          aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LWFybTY0LWdsaWJjL25vZGVfbW9k
+          dWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL3B0eS5ub2RlIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5
+          NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgt
+          YXJtNjQtZ2xpYmMvbm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvcHR5Lm5vZGUiLA0KICAgICAgInNoYTI1NiI6
+          ICI0N2U5ZTZiN2JhMzMxMWU5YmExNjc1NDk0ZjFhMWI0NzhlNmRkZjkzMjMxYWZlMWM5NzhjNjhjMzRlMjQyYjUyIiwNCiAgICAg
+          ICJieXRlcyI6IDIxMzg3MiwNCiAgICAgICJ0YXJnZXQiOiAibGludXgtYXJtNjQtZ2xpYmMiLA0KICAgICAgImtpbmQiOiAibmF0
+          aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LWFybTY0LWdsaWJjL3JpcGdyZXAv
+          bGludXgtYXJtNjQvcmciLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2
+          IiwNCiAgICAgICJzb3VyY2VSZWwiOiAicmlwZ3JlcC9saW51eC1hcm02NC9yZyIsDQogICAgICAic2hhMjU2IjogImUxNTJlYTY4
+          OWQ2ZTg0MjAzNTdlNTkyZjBkODI1M2I5NjQ3NmMxNjQxMThjYTNlNmUxMzA3NGZhMTcwNWRkZGEiLA0KICAgICAgImJ5dGVzIjog
+          NDc3MTI0MCwNCiAgICAgICJ0YXJnZXQiOiAibGludXgtYXJtNjQtZ2xpYmMiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUi
+          DQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LWFybTY0LWdsaWJjL2Jpbi9vcmNhLXByb3ZpZGVy
+          LWV4ZWMiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAg
+          ICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9saW51eC1hcm02NC1nbGliYy9iaW4vb3JjYS1wcm92aWRlci1l
+          eGVjIiwNCiAgICAgICJzaGEyNTYiOiAiZjc1ZTE2YjA0YjJmYTk2Y2I1Nzk5NGU0YTcyMzcxNDE3OTVkOWQ0N2M5NTg4ZGVhNjg5
+          YzY4YTRmZDc1MzdmZiIsDQogICAgICAiYnl0ZXMiOiAyMTI1NjAsDQogICAgICAidGFyZ2V0IjogImxpbnV4LWFybTY0LWdsaWJj
+          IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9saW51
+          eC14NjQtZ2xpYmMvLnNlcnZlci10YXJnZXQiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdh
+          MWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9saW51eC14NjQtZ2xpYmMv
+          LnNlcnZlci10YXJnZXQiLA0KICAgICAgInNoYTI1NiI6ICJmZmVkNzgwYWM4NjUzYmFjZmRhYTFkZDU5MWFjZjE1YTBmOWM5Njlk
+          MDA5N2NjNTFjZmVmMmVhNTQ5NTJmZDk4IiwNCiAgICAgICJieXRlcyI6IDE2LA0KICAgICAgInRhcmdldCI6ICJsaW51eC14NjQt
+          Z2xpYmMiLA0KICAgICAgImtpbmQiOiAidGFyZ2V0LW1hcmtlciINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdl
+          dHMvbGludXgteDY0LWdsaWJjLy5ydW50aW1lLW5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUx
+          NWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9saW51eC14NjQt
+          Z2xpYmMvLnJ1bnRpbWUtbm9kZSIsDQogICAgICAic2hhMjU2IjogIjQ4NzUwOWVjYzBiZmM3YzYxNGIzODM1ZTY5NDQzMTI2MmFi
+          MDFlOWY1ZjI5YTRkM2Y5ZDRkMDI5MWY2NzA0YjIiLA0KICAgICAgImJ5dGVzIjogNjUsDQogICAgICAidGFyZ2V0IjogImxpbnV4
+          LXg2NC1nbGliYyIsDQogICAgICAia2luZCI6ICJwaW5uZWQtcnVudGltZS1tYXJrZXIiDQogICAgfSwNCiAgICB7DQogICAgICAi
+          cGF0aCI6ICJ0YXJnZXRzL2xpbnV4LXg2NC1nbGliYy9ub2RlX21vZHVsZXMvQHBhcmNlbC93YXRjaGVyL3dhdGNoZXIubm9kZSIs
+          DQogICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJj
+          ZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL2xpbnV4LXg2NC1nbGliYy9ub2RlX21vZHVsZXMvQHBhcmNlbC93YXRjaGVy
+          L3dhdGNoZXIubm9kZSIsDQogICAgICAic2hhMjU2IjogImY1YTg2YTUyMzFmYjMzYzZjMTgzMDY0OWVhZmQyYzllNzI2NDdlZGI0
+          NWFhZDc1MzE0OGQwOGNlZTZhNDJkZWEiLA0KICAgICAgImJ5dGVzIjogNTIzMTUyLA0KICAgICAgInRhcmdldCI6ICJsaW51eC14
+          NjQtZ2xpYmMiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJn
+          ZXRzL2xpbnV4LXg2NC1nbGliYy9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9qb3VybmFsLWZpbGUtbG9jayIs
+          DQogICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJj
+          ZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL2xpbnV4LXg2NC1nbGliYy9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQv
+          UmVsZWFzZS9qb3VybmFsLWZpbGUtbG9jayIsDQogICAgICAic2hhMjU2IjogIjQ0MTQwYmM0MWQxMDk4OGVkYjI2ZmE1NzA1ZTVi
+          YmFhMDc1ZWIzMDkzNTAzOGU5NzA4YzcxMjlhNGM3MDQyNTYiLA0KICAgICAgImJ5dGVzIjogMjM0ODAsDQogICAgICAidGFyZ2V0
+          IjogImxpbnV4LXg2NC1nbGliYyIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJw
+          YXRoIjogInRhcmdldHMvbGludXgteDY0LWdsaWJjL25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL3B0eS5ub2Rl
+          IiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291
+          cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgteDY0LWdsaWJjL25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWls
+          ZC9SZWxlYXNlL3B0eS5ub2RlIiwNCiAgICAgICJzaGEyNTYiOiAiYTlmM2EzZmQ5NDgwNGYxNDZlM2YwMzFhODgzZTlkYmQwODgy
+          N2VhMDlmYmJmNWNiNGZjZjYzNjQzM2UzZTE2YiIsDQogICAgICAiYnl0ZXMiOiA3NzI4OCwNCiAgICAgICJ0YXJnZXQiOiAibGlu
+          dXgteDY0LWdsaWJjIiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAi
+          dGFyZ2V0cy9saW51eC14NjQtZ2xpYmMvcmlwZ3JlcC9saW51eC14NjQvcmciLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZl
+          ZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAicmlwZ3JlcC9saW51eC14NjQvcmci
+          LA0KICAgICAgInNoYTI1NiI6ICIxOTM5MDY2Nzk0OThkZTRkOTM5MzQ1YjkzN2ZhMjRlMGU2OWEwM2MyNDRiZDcwYzg1OWY1ZTQx
+          MjMyNzEzZjIxIiwNCiAgICAgICJieXRlcyI6IDU3MjgwMzIsDQogICAgICAidGFyZ2V0IjogImxpbnV4LXg2NC1nbGliYyIsDQog
+          ICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvbGludXgteDY0
+          LWdsaWJjL2Jpbi9vcmNhLXByb3ZpZGVyLWV4ZWMiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3
+          ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9saW51eC14NjQtZ2xp
+          YmMvYmluL29yY2EtcHJvdmlkZXItZXhlYyIsDQogICAgICAic2hhMjU2IjogImE5NWE1MDJlOTQwNGU5NTVhNTc4YjQ5MzEyN2Qx
+          ZjQ5ZWZiYjM2YjU4Y2M1OTZhZjBiNWIyNjM1NTljOTQwZTIiLA0KICAgICAgImJ5dGVzIjogNDMwODgsDQogICAgICAidGFyZ2V0
+          IjogImxpbnV4LXg2NC1nbGliYyIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJw
+          YXRoIjogInRhcmdldHMvbGludXgtYXJtNjQtbXVzbC8uc2VydmVyLXRhcmdldCIsDQogICAgICAic291cmNlIjogIjk4YmI2YzEx
+          NmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJn
+          ZXRzL2xpbnV4LWFybTY0LW11c2wvLnNlcnZlci10YXJnZXQiLA0KICAgICAgInNoYTI1NiI6ICI5MDU0YjBiMjcxY2I5NDk3OTEx
+          MjRmMDQwOThhMmRmZjM0M2E4MTE3ZGYzODI0YTg3NDA4N2EwZmRhMWZhZjdjIiwNCiAgICAgICJieXRlcyI6IDE3LA0KICAgICAg
+          InRhcmdldCI6ICJsaW51eC1hcm02NC1tdXNsIiwNCiAgICAgICJraW5kIjogInRhcmdldC1tYXJrZXIiDQogICAgfSwNCiAgICB7
+          DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LWFybTY0LW11c2wvLnJ1bnRpbWUtbm9kZSIsDQogICAgICAic291cmNlIjog
+          Ijk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1w
+          bGF0ZS90YXJnZXRzL2xpbnV4LWFybTY0LW11c2wvLnJ1bnRpbWUtbm9kZSIsDQogICAgICAic2hhMjU2IjogImRjZGMxMDU3ODM3
+          MjAwNmMwOWNiYzIzY2VkMjg4MmYwZGRlNGJhNjU2MzZlZWQ2NGRkMjYwNmE3YTY0MTdmNDEiLA0KICAgICAgImJ5dGVzIjogNjUs
+          DQogICAgICAidGFyZ2V0IjogImxpbnV4LWFybTY0LW11c2wiLA0KICAgICAgImtpbmQiOiAicGlubmVkLXJ1bnRpbWUtbWFya2Vy
+          Ig0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9saW51eC1hcm02NC1tdXNsL25vZGVfbW9kdWxlcy9AcGFy
+          Y2VsL3dhdGNoZXIvd2F0Y2hlci5ub2RlIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFi
+          ZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgtYXJtNjQtbXVzbC9u
+          b2RlX21vZHVsZXMvQHBhcmNlbC93YXRjaGVyL3dhdGNoZXIubm9kZSIsDQogICAgICAic2hhMjU2IjogImQyODUxYTVhNDIwNTNh
+          OTFmOGRmMjhlMGY4MWRhNTM5ODA5Y2QyZjMwNzUyMjE1YTZhMTAzNTgxMTMxOTRjYzYiLA0KICAgICAgImJ5dGVzIjogNDc4MDAw
+          LA0KICAgICAgInRhcmdldCI6ICJsaW51eC1hcm02NC1tdXNsIiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0s
+          DQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9saW51eC1hcm02NC1tdXNsL25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWls
+          ZC9SZWxlYXNlL2pvdXJuYWwtZmlsZS1sb2NrIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3
+          YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgtYXJtNjQtbXVz
+          bC9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9qb3VybmFsLWZpbGUtbG9jayIsDQogICAgICAic2hhMjU2Ijog
+          IjE3NDMwNGFkMzBjYzg2NWM3ZTE3NDBkMDMxNDY0NGI1MmQwZjczMGY3MjY2ZjE2OWJlNDhlNjkwN2Y2MTZiNTkiLA0KICAgICAg
+          ImJ5dGVzIjogNzM2NDAsDQogICAgICAidGFyZ2V0IjogImxpbnV4LWFybTY0LW11c2wiLA0KICAgICAgImtpbmQiOiAibmF0aXZl
+          LWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LWFybTY0LW11c2wvbm9kZV9tb2R1bGVz
+          L25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvcHR5Lm5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUx
+          NWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9saW51eC1hcm02
+          NC1tdXNsL25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL3B0eS5ub2RlIiwNCiAgICAgICJzaGEyNTYiOiAiN2Ri
+          ZWI0ZGMzZjAyNGQ0N2ViYTg4NWUyZjA1MDA4MmI3YzIwZTU2MDY4NjI4OTU0YTc1NjU0ODNjNmM3Y2MzOCIsDQogICAgICAiYnl0
+          ZXMiOiA4MjQ3MiwNCiAgICAgICJ0YXJnZXQiOiAibGludXgtYXJtNjQtbXVzbCIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmls
+          ZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvbGludXgtYXJtNjQtbXVzbC9yaXBncmVwL2xpbnV4LWFy
+          bTY0L3JnIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAg
+          ICAic291cmNlUmVsIjogInJpcGdyZXAvbGludXgtYXJtNjQvcmciLA0KICAgICAgInNoYTI1NiI6ICJlMTUyZWE2ODlkNmU4NDIw
+          MzU3ZTU5MmYwZDgyNTNiOTY0NzZjMTY0MTE4Y2EzZTZlMTMwNzRmYTE3MDVkZGRhIiwNCiAgICAgICJieXRlcyI6IDQ3NzEyNDAs
+          DQogICAgICAidGFyZ2V0IjogImxpbnV4LWFybTY0LW11c2wiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwN
+          CiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LWFybTY0LW11c2wvYmluL29yY2EtcHJvdmlkZXItZXhlYyIsDQog
+          ICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJl
+          bCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL2xpbnV4LWFybTY0LW11c2wvYmluL29yY2EtcHJvdmlkZXItZXhlYyIsDQogICAg
+          ICAic2hhMjU2IjogImI3NDdkM2JlZjRhMmQyZDM4NWM1MWJkYWVlYTQwNWI3YzcxM2JiNDEyNDdhN2I5NTM1MjUyMWNiMWRiYmNm
+          NzUiLA0KICAgICAgImJ5dGVzIjogNzY1MzYsDQogICAgICAidGFyZ2V0IjogImxpbnV4LWFybTY0LW11c2wiLA0KICAgICAgImtp
+          bmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LXg2NC1tdXNsLy5z
+          ZXJ2ZXItdGFyZ2V0IiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIs
+          DQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgteDY0LW11c2wvLnNlcnZlci10YXJnZXQi
+          LA0KICAgICAgInNoYTI1NiI6ICJiYTY5YTNlOTgyY2MyYTc0MDkxOTY4ZmU0NWMzYjYwYTkzYmQzODNiMjc3ZjYyYzBiMGQ3Nzkw
+          MDNjZmQ4NjY3IiwNCiAgICAgICJieXRlcyI6IDE1LA0KICAgICAgInRhcmdldCI6ICJsaW51eC14NjQtbXVzbCIsDQogICAgICAi
+          a2luZCI6ICJ0YXJnZXQtbWFya2VyIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9saW51eC14NjQtbXVz
+          bC8ucnVudGltZS1ub2RlIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1
+          NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgteDY0LW11c2wvLnJ1bnRpbWUtbm9k
+          ZSIsDQogICAgICAic2hhMjU2IjogImNhZDljNjc4Mjg2YjNmMWQ2NWYxYjAxNmY1NTkxNWE5NTllZTNkMWE2NGJhNTJiM2FmYzJh
+          N2M3OTRkOWU1NTIiLA0KICAgICAgImJ5dGVzIjogNjUsDQogICAgICAidGFyZ2V0IjogImxpbnV4LXg2NC1tdXNsIiwNCiAgICAg
+          ICJraW5kIjogInBpbm5lZC1ydW50aW1lLW1hcmtlciINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvbGlu
+          dXgteDY0LW11c2wvbm9kZV9tb2R1bGVzL0BwYXJjZWwvd2F0Y2hlci93YXRjaGVyLm5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5
+          OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxh
+          dGUvdGFyZ2V0cy9saW51eC14NjQtbXVzbC9ub2RlX21vZHVsZXMvQHBhcmNlbC93YXRjaGVyL3dhdGNoZXIubm9kZSIsDQogICAg
+          ICAic2hhMjU2IjogImZlYTBjZWUyZDU3OGE1YWE2MmM2Y2RjZWI2MWJjNDM5MjAzMWQ1YTNjMzdhNzVhZmI0YTNlMTA5YTk5MDYx
+          ZjYiLA0KICAgICAgImJ5dGVzIjogNTExMTYwLA0KICAgICAgInRhcmdldCI6ICJsaW51eC14NjQtbXVzbCIsDQogICAgICAia2lu
+          ZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvbGludXgteDY0LW11c2wvbm9k
+          ZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2Uvam91cm5hbC1maWxlLWxvY2siLA0KICAgICAgInNvdXJjZSI6ICI5OGJi
+          NmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUv
+          dGFyZ2V0cy9saW51eC14NjQtbXVzbC9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9qb3VybmFsLWZpbGUtbG9j
+          ayIsDQogICAgICAic2hhMjU2IjogIjdhOWMyNjlhYTk1ODA1ZmI4YmJjNTU3YmNlOGVmY2Y3MTY4MmE1YmJjMmY3ZTA3NTg1OWM4
+          ZWRmZjY3ZmQ5Y2IiLA0KICAgICAgImJ5dGVzIjogMTkxMTIsDQogICAgICAidGFyZ2V0IjogImxpbnV4LXg2NC1tdXNsIiwNCiAg
+          ICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9saW51eC14NjQt
+          bXVzbC9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9wdHkubm9kZSIsDQogICAgICAic291cmNlIjogIjk4YmI2
+          YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90
+          YXJnZXRzL2xpbnV4LXg2NC1tdXNsL25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL3B0eS5ub2RlIiwNCiAgICAg
+          ICJzaGEyNTYiOiAiZGYxOWYyNmIyMjExMDE0ZDRiZjExZmMxM2UxOGY4MGNmYzc1ZjMyNzYyOGVlNmYwNzNmOTM2YWZhZTczYzky
+          ZiIsDQogICAgICAiYnl0ZXMiOiA4OTMyMCwNCiAgICAgICJ0YXJnZXQiOiAibGludXgteDY0LW11c2wiLA0KICAgICAgImtpbmQi
+          OiAibmF0aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LXg2NC1tdXNsL3JpcGdy
+          ZXAvbGludXgteDY0L3JnIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1
+          NiIsDQogICAgICAic291cmNlUmVsIjogInJpcGdyZXAvbGludXgteDY0L3JnIiwNCiAgICAgICJzaGEyNTYiOiAiMTkzOTA2Njc5
+          NDk4ZGU0ZDkzOTM0NWI5MzdmYTI0ZTBlNjlhMDNjMjQ0YmQ3MGM4NTlmNWU0MTIzMjcxM2YyMSIsDQogICAgICAiYnl0ZXMiOiA1
+          NzI4MDMyLA0KICAgICAgInRhcmdldCI6ICJsaW51eC14NjQtbXVzbCIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAg
+          ICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvbGludXgteDY0LW11c2wvYmluL29yY2EtcHJvdmlkZXItZXhlYyIs
+          DQogICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJj
+          ZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL2xpbnV4LXg2NC1tdXNsL2Jpbi9vcmNhLXByb3ZpZGVyLWV4ZWMiLA0KICAg
+          ICAgInNoYTI1NiI6ICIwMTcxODU1OWI2ODBhZGVkMDgxODAwNTQ0NzI2MDMyODFmZGNmODY0NDUzN2M5MWUxMWUwN2RmMjc5ZTg1
+          OGVmIiwNCiAgICAgICJieXRlcyI6IDM4MzQ0LA0KICAgICAgInRhcmdldCI6ICJsaW51eC14NjQtbXVzbCIsDQogICAgICAia2lu
+          ZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvd2luMzItYXJtNjQvLnNlcnZl
+          ci10YXJnZXQiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAg
+          ICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy93aW4zMi1hcm02NC8uc2VydmVyLXRhcmdldCIsDQogICAg
+          ICAic2hhMjU2IjogImJmZTdlZjgxOTg4ZDA5MmM2MDJiZjdlYzg0NmM5MmU5Y2MzZWZkNDdlODM2YzYzZTVmYzkzYjZiM2NmM2U4
+          YTkiLA0KICAgICAgImJ5dGVzIjogMTIsDQogICAgICAidGFyZ2V0IjogIndpbjMyLWFybTY0IiwNCiAgICAgICJraW5kIjogInRh
+          cmdldC1tYXJrZXIiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL3dpbjMyLWFybTY0Ly5ydW50aW1lLW5v
+          ZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJz
+          b3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy93aW4zMi1hcm02NC8ucnVudGltZS1ub2RlIiwNCiAgICAgICJzaGEy
+          NTYiOiAiMTY4YmQ1NDA5MWRlMWI4NTdiMGRkMTBlZjhkM2I5OWQ5NWNjYTkzMTU1YmU1ZDcxYzVlOTgyYjVhODcyZDMwZSIsDQog
+          ICAgICAiYnl0ZXMiOiA2NSwNCiAgICAgICJ0YXJnZXQiOiAid2luMzItYXJtNjQiLA0KICAgICAgImtpbmQiOiAicGlubmVkLXJ1
+          bnRpbWUtbWFya2VyIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy93aW4zMi1hcm02NC9ub2RlX21vZHVs
+          ZXMvQHBhcmNlbC93YXRjaGVyL3dhdGNoZXIubm9kZSIsDQogICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1
+          Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL3dpbjMyLWFybTY0
+          L25vZGVfbW9kdWxlcy9AcGFyY2VsL3dhdGNoZXIvd2F0Y2hlci5ub2RlIiwNCiAgICAgICJzaGEyNTYiOiAiNTliMTE5MmM0OGM4
+          YTg5MzkyZTcxNjA2MGQ1OTlmNjJhYzcwNzNlNGYzNmVhZjNjNjRjZmVjMTEwMGY4NzY0NCIsDQogICAgICAiYnl0ZXMiOiA1Njkx
+          MDQsDQogICAgICAidGFyZ2V0IjogIndpbjMyLWFybTY0IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQog
+          ICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy93aW4zMi1hcm02NC9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFz
+          ZS9qb3VybmFsLWZpbGUtbG9jay5leGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJm
+          YTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy93aW4zMi1hcm02NC9ub2RlX21v
+          ZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9qb3VybmFsLWZpbGUtbG9jay5leGUiLA0KICAgICAgInNoYTI1NiI6ICI3ZWJm
+          MzcyNDIwODFiNDcyZjgyNzE5ZDA1MTg4OTI2ZDJlN2Q3ZTA3YzYzZmE0MzVhYThhNGYzMmVkMWRhZjBlIiwNCiAgICAgICJieXRl
+          cyI6IDE1OTAxNiwNCiAgICAgICJ0YXJnZXQiOiAid2luMzItYXJtNjQiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQog
+          ICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL3dpbjMyLWFybTY0L25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWls
+          ZC9SZWxlYXNlL2NvbnB0eS5ub2RlIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmEx
+          ZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvd2luMzItYXJtNjQvbm9kZV9tb2R1
+          bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvY29ucHR5Lm5vZGUiLA0KICAgICAgInNoYTI1NiI6ICI1MmExYjEwOGI4OGY3ZmI2
+          NGYyYzQ2Y2VhOTMzMDNkOGRjYmQxOGNmMDc4MWY2NzQ1OGQ2YzE2NWVmMGY0NDY1IiwNCiAgICAgICJieXRlcyI6IDIxNjM0NzIs
+          DQogICAgICAidGFyZ2V0IjogIndpbjMyLWFybTY0IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAg
+          ew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy93aW4zMi1hcm02NC9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9j
+          b25wdHlfY29uc29sZV9saXN0Lm5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJm
+          YTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy93aW4zMi1hcm02NC9ub2RlX21v
+          ZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9jb25wdHlfY29uc29sZV9saXN0Lm5vZGUiLA0KICAgICAgInNoYTI1NiI6ICI1
+          MTg2ZjZlZmU2MjY2MDk0ZTNmMTAwZmM2ZmQ3ZDAzZjhjOGVlYTYwNjJmMmMyZGU3OTNiMTUwNjYyODQ0OGJkIiwNCiAgICAgICJi
+          eXRlcyI6IDEzNDQ0MCwNCiAgICAgICJ0YXJnZXQiOiAid2luMzItYXJtNjQiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUi
+          DQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL3dpbjMyLWFybTY0L25vZGVfbW9kdWxlcy9ub2RlLXB0eS9i
+          dWlsZC9SZWxlYXNlL2NvbnB0eS9jb25wdHkuZGxsIiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTVi
+          Nzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvd2luMzItYXJtNjQv
+          bm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvY29ucHR5L2NvbnB0eS5kbGwiLA0KICAgICAgInNoYTI1NiI6ICJi
+          NmNjYTVmMTA4MTExMWY1OWU1MjU1ZWVjMDQzZDkyNGViZDExYTg2ZDA5OTg2YzBkMTIxYjY4MDU0MGIzMzgwIiwNCiAgICAgICJi
+          eXRlcyI6IDEwNjUyOCwNCiAgICAgICJ0YXJnZXQiOiAid2luMzItYXJtNjQiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUi
+          DQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL3dpbjMyLWFybTY0L25vZGVfbW9kdWxlcy9ub2RlLXB0eS9i
+          dWlsZC9SZWxlYXNlL2NvbnB0eS9PcGVuQ29uc29sZS5leGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2
+          MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy93aW4zMi1h
+          cm02NC9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9jb25wdHkvT3BlbkNvbnNvbGUuZXhlIiwNCiAgICAgICJz
+          aGEyNTYiOiAiYjc3NjNiYTI3ZTgwZDVlODRmOWU2MGQxMzY4ZWMyZGRiMjVkZmQxMDI4MzMzNmMwYzlmM2YyNTJkMzVjYjJmOCIs
+          DQogICAgICAiYnl0ZXMiOiAxMTk0MDI0LA0KICAgICAgInRhcmdldCI6ICJ3aW4zMi1hcm02NCIsDQogICAgICAia2luZCI6ICJu
+          YXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvd2luMzItYXJtNjQvbm9kZV9tb2R1bGVz
+          L25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvcHR5Lm5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUx
+          NWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy93aW4zMi1hcm02
+          NC9ub2RlX21vZHVsZXMvbm9kZS1wdHkvYnVpbGQvUmVsZWFzZS9wdHkubm9kZSIsDQogICAgICAic2hhMjU2IjogIjc4N2E5ODA1
+          NGNkNDIyMDU1ZTQ1M2I2MDkyZDZiNzRjYmFmYWI2ZTEwOGY2ZmIzZTFhZWExMmI1ZDhlMGExZTIiLA0KICAgICAgImJ5dGVzIjog
+          MzA1NDE2LA0KICAgICAgInRhcmdldCI6ICJ3aW4zMi1hcm02NCIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9
+          LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvd2luMzItYXJtNjQvbm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxkL1Jl
+          bGVhc2Uvd2lucHR5LmRsbCIsDQogICAgICAic291cmNlIjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEw
+          NTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10ZW1wbGF0ZS90YXJnZXRzL3dpbjMyLWFybTY0L25vZGVfbW9kdWxlcy9u
+          b2RlLXB0eS9idWlsZC9SZWxlYXNlL3dpbnB0eS5kbGwiLA0KICAgICAgInNoYTI1NiI6ICJhY2VhMjJkNGEzMWE1MDdhZjIzMmQy
+          MDQzODM1Y2Q5OGE1NmY2N2QzZGU0NjU3NzRjODI3ZTZiMDFiZTdlMjM4IiwNCiAgICAgICJieXRlcyI6IDI0ODA4MCwNCiAgICAg
+          ICJ0YXJnZXQiOiAid2luMzItYXJtNjQiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAg
+          ICAicGF0aCI6ICJ0YXJnZXRzL3dpbjMyLWFybTY0L25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL3dpbnB0eS1h
+          Z2VudC5leGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAg
+          ICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy93aW4zMi1hcm02NC9ub2RlX21vZHVsZXMvbm9kZS1wdHkv
+          YnVpbGQvUmVsZWFzZS93aW5wdHktYWdlbnQuZXhlIiwNCiAgICAgICJzaGEyNTYiOiAiN2I4ODA1NTQ2YzA2MmM0ZGM2YjA2NjNi
+          Nzc4ZTIxZmUyYWZiZDBiOTk3MWYzMjM4MjEyZDU4MGRiMzYzNjYxNCIsDQogICAgICAiYnl0ZXMiOiAyOTg3NzYsDQogICAgICAi
+          dGFyZ2V0IjogIndpbjMyLWFybTY0IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAg
+          InBhdGgiOiAidGFyZ2V0cy93aW4zMi1hcm02NC9yaXBncmVwL3dpbjMyLWFybTY0L3JnLmV4ZSIsDQogICAgICAic291cmNlIjog
+          Ijk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJyaXBncmVwL3dp
+          bjMyLWFybTY0L3JnLmV4ZSIsDQogICAgICAic2hhMjU2IjogImY4NDFkMjA4ZjQ5ODgyMTFjNWZhZmNmMzI3MDA5YWVlYzllMjQ2
+          N2Q5MDU4N2I2NzhhYmRmMTY3NTJkNDNmZWYiLA0KICAgICAgImJ5dGVzIjogNDg5NjAwOCwNCiAgICAgICJ0YXJnZXQiOiAid2lu
+          MzItYXJtNjQiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJn
+          ZXRzL3dpbjMyLWFybTY0L3dpbmRvd3MtcHJvY2Vzcy10cmVlLm5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlm
+          Mjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy93
+          aW4zMi1hcm02NC93aW5kb3dzLXByb2Nlc3MtdHJlZS5ub2RlIiwNCiAgICAgICJzaGEyNTYiOiAiNmJiNmQ5NzcyNDk1MWEzYzg3
+          MjczMDI0NzE3N2FhZTRkZGVjMmQzYzMwYThjM2I4NTRkYTk3ODkxMjgxMWRlZiIsDQogICAgICAiYnl0ZXMiOiAxOTMzMjgsDQog
+          ICAgICAidGFyZ2V0IjogIndpbjMyLWFybTY0IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0K
+          ICAgICAgInBhdGgiOiAidGFyZ2V0cy93aW4zMi1hcm02NC93aW5kb3dzLXNlY3VyaXR5Lm5vZGUiLA0KICAgICAgInNvdXJjZSI6
+          ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVt
+          cGxhdGUvdGFyZ2V0cy93aW4zMi1hcm02NC93aW5kb3dzLXNlY3VyaXR5Lm5vZGUiLA0KICAgICAgInNoYTI1NiI6ICJlZTlkZDlk
+          MWE3MzYyZjM5NjgwYzg4OThlM2M3YjliMDI5ZDM2N2U5YzRiNzczNWJkZmNiNGMxNzk5YmViODhiIiwNCiAgICAgICJieXRlcyI6
+          IDE5MzMyMCwNCiAgICAgICJ0YXJnZXQiOiAid2luMzItYXJtNjQiLA0KICAgICAgImtpbmQiOiAibmF0aXZlLWZpbGUiDQogICAg
+          fSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL3dpbjMyLWFybTY0L2Jpbi9vcmNhLmV4ZSIsDQogICAgICAic291cmNl
+          IjogIjk4YmI2YzExNmVlOWYyODQ0OTYwNTE1Yjc4N2ExYmZhMWUyODEwNTYiLA0KICAgICAgInNvdXJjZVJlbCI6ICJvcmNhZC10
+          ZW1wbGF0ZS90YXJnZXRzL3dpbjMyLWFybTY0L2Jpbi9vcmNhLmV4ZSIsDQogICAgICAic2hhMjU2IjogImVhNTBkZDc2YmVkNjFl
+          YTQ5ZmJhZWMzZThiNTFjNGIwMmU0N2NjMjE0NmNhZTAwY2MwZmEyOGZlMTY3ZWVjY2MiLA0KICAgICAgImJ5dGVzIjogMzgwNjgw
+          LA0KICAgICAgInRhcmdldCI6ICJ3aW4zMi1hcm02NCIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAg
+          IHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvbGludXgteDY0LWdsaWJjMjE3Ly5zZXJ2ZXItdGFyZ2V0IiwNCiAgICAgICJzb3Vy
+          Y2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2Fk
+          LXRlbXBsYXRlL3RhcmdldHMvbGludXgteDY0LWdsaWJjMjE3Ly5zZXJ2ZXItdGFyZ2V0IiwNCiAgICAgICJzaGEyNTYiOiAiYzY4
+          Y2I3MmRlNWY1YmQ0NDU0Y2RkNTE3YjEwZDVjZTQwYWM5NDk5ZjE0M2VlN2MyYjBmNTEzYmU1YWViMmNlNSIsDQogICAgICAiYnl0
+          ZXMiOiAxOSwNCiAgICAgICJ0YXJnZXQiOiAibGludXgteDY0LWdsaWJjMjE3IiwNCiAgICAgICJraW5kIjogInRhcmdldC1tYXJr
+          ZXIiDQogICAgfSwNCiAgICB7DQogICAgICAicGF0aCI6ICJ0YXJnZXRzL2xpbnV4LXg2NC1nbGliYzIxNy8ucnVudGltZS1ub2Rl
+          IiwNCiAgICAgICJzb3VyY2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291
+          cmNlUmVsIjogIm9yY2FkLXRlbXBsYXRlL3RhcmdldHMvbGludXgteDY0LWdsaWJjMjE3Ly5ydW50aW1lLW5vZGUiLA0KICAgICAg
+          InNoYTI1NiI6ICJlMDZlZjQxMThmMDJmZDZlYjY5YjZjMTIxYjg1MDc5OTAwNzIzMzM3YTJkYTg1MTZhNmQxNmJlMGExYWE2ZDRl
+          IiwNCiAgICAgICJieXRlcyI6IDY1LA0KICAgICAgInRhcmdldCI6ICJsaW51eC14NjQtZ2xpYmMyMTciLA0KICAgICAgImtpbmQi
+          OiAicGlubmVkLXJ1bnRpbWUtbWFya2VyIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAidGFyZ2V0cy9saW51eC14NjQt
+          Z2xpYmMyMTcvbm9kZV9tb2R1bGVzL0BwYXJjZWwvd2F0Y2hlci93YXRjaGVyLm5vZGUiLA0KICAgICAgInNvdXJjZSI6ICI5OGJi
+          NmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUv
+          dGFyZ2V0cy9saW51eC14NjQtZ2xpYmMyMTcvbm9kZV9tb2R1bGVzL0BwYXJjZWwvd2F0Y2hlci93YXRjaGVyLm5vZGUiLA0KICAg
+          ICAgInNoYTI1NiI6ICIxMTBmMmY1ZjgwNzhjNmNkOWNjMmVkYjUyNzk0NmM1MmI2YzhiNDZlNmQ2ZmZmYjU5MzkzODJlM2ZhMDEw
+          NzcyIiwNCiAgICAgICJieXRlcyI6IDI0NzQ2NzIsDQogICAgICAidGFyZ2V0IjogImxpbnV4LXg2NC1nbGliYzIxNyIsDQogICAg
+          ICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMvbGludXgteDY0LWds
+          aWJjMjE3L25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL2pvdXJuYWwtZmlsZS1sb2NrIiwNCiAgICAgICJzb3Vy
+          Y2UiOiAiOThiYjZjMTE2ZWU5ZjI4NDQ5NjA1MTViNzg3YTFiZmExZTI4MTA1NiIsDQogICAgICAic291cmNlUmVsIjogIm9yY2Fk
+          LXRlbXBsYXRlL3RhcmdldHMvbGludXgteDY0LWdsaWJjMjE3L25vZGVfbW9kdWxlcy9ub2RlLXB0eS9idWlsZC9SZWxlYXNlL2pv
+          dXJuYWwtZmlsZS1sb2NrIiwNCiAgICAgICJzaGEyNTYiOiAiODBiNWMwZDhmNDUzZmY0Mzg0NmFhZjExNWQxYTk1N2VlMDIwNmVh
+          YjU2NjViZGJiNjM2ZGMwYTVhMDE1NDFlNSIsDQogICAgICAiYnl0ZXMiOiAxNzUxMiwNCiAgICAgICJ0YXJnZXQiOiAibGludXgt
+          eDY0LWdsaWJjMjE3IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgiOiAi
+          dGFyZ2V0cy9saW51eC14NjQtZ2xpYmMyMTcvbm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxkL1JlbGVhc2UvcHR5Lm5vZGUiLA0K
+          ICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VS
+          ZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9saW51eC14NjQtZ2xpYmMyMTcvbm9kZV9tb2R1bGVzL25vZGUtcHR5L2J1aWxk
+          L1JlbGVhc2UvcHR5Lm5vZGUiLA0KICAgICAgInNoYTI1NiI6ICIyNjA3MWZkMTU3NjRkYjM4NzY0NTcyOGI3ZTY3OTkyMmNmMDE5
+          MjE1ZjY4NTUzYjk4Y2ZlMzVhYzFlOGE2NDg3IiwNCiAgICAgICJieXRlcyI6IDQwNjM1MiwNCiAgICAgICJ0YXJnZXQiOiAibGlu
+          dXgteDY0LWdsaWJjMjE3IiwNCiAgICAgICJraW5kIjogIm5hdGl2ZS1maWxlIg0KICAgIH0sDQogICAgew0KICAgICAgInBhdGgi
+          OiAidGFyZ2V0cy9saW51eC14NjQtZ2xpYmMyMTcvcmlwZ3JlcC9saW51eC14NjQvcmciLA0KICAgICAgInNvdXJjZSI6ICI5OGJi
+          NmMxMTZlZTlmMjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAicmlwZ3JlcC9saW51eC14
+          NjQvcmciLA0KICAgICAgInNoYTI1NiI6ICIxOTM5MDY2Nzk0OThkZTRkOTM5MzQ1YjkzN2ZhMjRlMGU2OWEwM2MyNDRiZDcwYzg1
+          OWY1ZTQxMjMyNzEzZjIxIiwNCiAgICAgICJieXRlcyI6IDU3MjgwMzIsDQogICAgICAidGFyZ2V0IjogImxpbnV4LXg2NC1nbGli
+          YzIxNyIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9LA0KICAgIHsNCiAgICAgICJwYXRoIjogInRhcmdldHMv
+          bGludXgteDY0LWdsaWJjMjE3L2Jpbi9vcmNhLXByb3ZpZGVyLWV4ZWMiLA0KICAgICAgInNvdXJjZSI6ICI5OGJiNmMxMTZlZTlm
+          Mjg0NDk2MDUxNWI3ODdhMWJmYTFlMjgxMDU2IiwNCiAgICAgICJzb3VyY2VSZWwiOiAib3JjYWQtdGVtcGxhdGUvdGFyZ2V0cy9s
+          aW51eC14NjQtZ2xpYmMyMTcvYmluL29yY2EtcHJvdmlkZXItZXhlYyIsDQogICAgICAic2hhMjU2IjogIjhjMjE4MDczNjc4ZmRi
+          MDRiZTM3ZTNhZjFiYjA3MWQ2NGRiNGYyMzk1ODA2YzZmNjM2Y2Q5YjUwZWQ4M2E1MmUiLA0KICAgICAgImJ5dGVzIjogMzcxNjgs
+          DQogICAgICAidGFyZ2V0IjogImxpbnV4LXg2NC1nbGliYzIxNyIsDQogICAgICAia2luZCI6ICJuYXRpdmUtZmlsZSINCiAgICB9
+          DQogIF0NCn0NCg==
+          '@
+          [IO.File]::WriteAllBytes($approved66,[Convert]::FromBase64String($input64))
+          RequireHash $approved66 'afd3bcb089e8583daaec90c4cea8a65f5c69efb520d5f547ab47684cdc92b9e5'
+          function Get-ExactStage2([string]$Source,[string]$File,[long]$Bytes,[string]$Hash,[string]$Hash512,[string]$RedirectPath) {
+            if(Test-Path -LiteralPath $File){throw 'Stage II fresh download destination required'}
+            $u=[Uri]::new($Source);$handler=[Net.Http.HttpClientHandler]::new();$handler.AllowAutoRedirect=$false
+            $handler.UseCookies=$false;$handler.UseDefaultCredentials=$false
+            $client=[Net.Http.HttpClient]::new($handler);$client.Timeout=[TimeSpan]::FromMinutes(6)
+            $deadline=[Threading.CancellationTokenSource]::new([TimeSpan]::FromMinutes(7))
+            try {
+              for($hop=0;$hop -le 1;$hop++){
+                if($u.Scheme -cne 'https' -or $u.Port -ne 443 -or $u.UserInfo -ne '' -or $u.Fragment -ne ''){throw 'Unsafe approved archive URL'}
+                if($hop -eq 0){
+                  if($u.AbsoluteUri -cne $Source -or $u.DnsSafeHost -cne 'github.com' -or $u.Query -ne ''){throw 'Invalid exact GitHub release source'}
+                }elseif($u.DnsSafeHost -cne 'release-assets.githubusercontent.com' -or $u.AbsolutePath -notmatch '^/github-production-release-asset/[0-9]+/[0-9a-fA-F-]{36}$' -or ($RedirectPath -and $u.AbsolutePath -cne $RedirectPath)){throw 'Unapproved GitHub release asset redirect'}
+                $response=$client.GetAsync($u,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$deadline.Token).GetAwaiter().GetResult()
+                try {
+                  $status=[int]$response.StatusCode
+                  Write-Host ("STAGE2_DOWNLOAD host={0} path={1} status={2} pinnedBytes={3}" -f $u.DnsSafeHost,$u.AbsolutePath,$status,$Bytes)
+                  if($status -in @(301,302,303,307,308)){
+                    if($hop -ne 0 -or $null -eq $response.Headers.Location -or -not $response.Headers.Location.IsAbsoluteUri){throw 'Unapproved redirect chain'}
+                    $u=$response.Headers.Location;continue
+                  }
+                  if($status -ne 200 -or $response.Content.Headers.ContentLength -ne $Bytes){throw 'Stage II archive status/content length differs'}
+                  $stream=$response.Content.ReadAsStreamAsync($deadline.Token).GetAwaiter().GetResult()
+                  try {
+                    $out=[IO.File]::Open($File,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                    try {
+                      $buffer=[byte[]]::new(65536);[long]$count=0
+                      do {
+                        $n=$stream.ReadAsync($buffer,0,$buffer.Length,$deadline.Token).GetAwaiter().GetResult()
+                        $count+=$n;if($count -gt $Bytes){throw 'Stage II archive exceeded exact bound'}
+                        if($n){$out.Write($buffer,0,$n)}
+                      }while($n -gt 0)
+                      if($count -ne $Bytes){throw 'Stage II archive truncated'}
+                    }finally{$out.Dispose()}
+                  }finally{$stream.Dispose()}
+                  RequireHash $File $Hash
+                  if($Hash512){
+                    $f=[IO.File]::OpenRead($File);try{$h=[Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData($f))}finally{$f.Dispose()}
+                    if($h -cne $Hash512){throw 'Original builder SHA512 mismatch'}
+                    Write-Host ('ORIGINAL_BUILDER_SHA512 '+$h)
+                  }
+                  return
+                }finally{$response.Dispose()}
+              }
+              throw 'Stage II redirect/response limit exceeded'
+            }finally{$deadline.Dispose();$client.Dispose();$handler.Dispose()}
+          }
+          $approvedArchives=@(
+            [ordered]@{url='https://github.com/stablyai/orca/releases/download/v1.4.291/orca-windows-setup.exe';path=(Join-Path $stage2 'upstream.exe');bytes=219279120L;sha='4188c17dc11f6d2f85f13e9d88cc6bb99419b3c9fd9620375bc7b94de492b605';sha512='';redirect=''},
+            [ordered]@{url='https://github.com/electron-userland/electron-builder-binaries/releases/download/7zip@1.0.0/7zip-win-x64.tar.gz';path=(Join-Path $env:ELECTRON_BUILDER_CACHE '7zip@1.0.0/7zip-win-x64.tar.gz');bytes=491982L;sha='be071f15bd6da2f78fe81c6ddef2009b0c4d8a51f36b780cb806c7e6df95e1b3';sha512='IUKifFckmtqJKu6ix8mNguYpSn0uTD1WuxHJA+tlmzBvPJKjSzQ8fR+fpRbVc7OdnYEYGzYKR1uAI4DsUs7VCw==';redirect='/github-production-release-asset/65527128/512b7822-46b6-462d-bd9c-2fd8268d82e8'},
+            [ordered]@{url='https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis-3.0.4.1/nsis-3.0.4.1.7z';path=(Join-Path $env:ELECTRON_BUILDER_CACHE 'nsis-3.0.4.1/nsis-3.0.4.1.7z');bytes=1287512L;sha='9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa';sha512='VKMiizYdmNdJOWpRGz4trl4lD++BvYP2irAXpMilheUP0pc93iKlWAoP843Vlraj8YG19CVn0j+dCo/hURz9+Q==';redirect='/github-production-release-asset/65527128/10518a80-10f6-11ea-8d2f-403bab81b4cd'},
+            [ordered]@{url='https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis-resources-3.4.1/nsis-resources-3.4.1.7z';path=(Join-Path $env:ELECTRON_BUILDER_CACHE 'nsis-resources-3.4.1/nsis-resources-3.4.1.7z');bytes=730800L;sha='593a9a92ef958321293ac6a2ee61e64bf1bd543142a5bd6b3d310709cc924103';sha512='Dqd6g+2buwwvoG1Vyf6BHR1b+25QMmPcwZx40atOT57gH27rkjOei1L0JTldxZu4NFoEmW4kJgZ3DlSWVON3+Q==';redirect='/github-production-release-asset/65527128/64ac4a00-a87a-11e9-901b-f221c4fd0776'}
+          )
+          [long]$archiveTotal=0; foreach($archive in $approvedArchives){$archiveTotal+=$archive.bytes}
+          if($approvedArchives.Count -ne 4 -or $archiveTotal -ne 221789414){throw 'Approved four-archive scope differs'}
+          foreach($archive in $approvedArchives){
+            $null=New-Item -ItemType Directory -Force -Path (Split-Path -Parent $archive.path)
+            Get-ExactStage2 $archive.url $archive.path $archive.bytes $archive.sha $archive.sha512 $archive.redirect
+            $officialCount++
+          }
+          $upstream=Get-AuthenticodeSignature -LiteralPath $approvedArchives[0].path
+          if($upstream.Status -ne 'Valid' -or $null -eq $upstream.SignerCertificate -or $upstream.SignerCertificate.Thumbprint -cne 'F7394FAE852E68922222C04A4364204298E6E82E' -or $null -eq $upstream.TimeStamperCertificate){throw 'Original upstream signer/timestamp not verified'}
+          Write-Host ('UPSTREAM_SIGNATURE '+$upstream.Status+' signer='+$upstream.SignerCertificate.Subject+' thumbprint='+$upstream.SignerCertificate.Thumbprint+' timeSigner='+$upstream.TimeStamperCertificate.Subject)
+          $sevenRoot=Join-Path $stage2 'seven'
+          SafeTar $approvedArchives[1].path $sevenRoot
+          $seven=Join-Path $sevenRoot '7zip/bin/7za.exe'
+          RequireHash $seven '223B873C50380FE9A39F1A22B6ABF8D46DB506E1C08D08312902F6F3CD1F7AC3'
+          Record 'stage2-approved-downloads' 0 'exact four fresh official archives, complete length/SHA256, original 3 builder SHA512, valid old signature only'
+          # Remaining work has no authorized external acquisition. Original builder cache has the exact archives.
+          $guard=Join-Path $stage2 'offline-guard.cjs'
+          $guardText=@'
+          'use strict';
+          // Local audit policy: do not acquire any new external dependency.
+          // This is solely a process-level network deny guard, not a product/rebuild/verification mock.
+          const net=require('node:net');
+          function allowed(h){return ['127.0.0.1','localhost','::1','[::1]','::ffff:127.0.0.1'].includes(String(h??'localhost').toLowerCase());}
+          function deny(h){const e=new Error('LOCAL_AUDIT_OFFLINE_DENIED: external network host '+h);e.code='LOCAL_AUDIT_OFFLINE_DENIED';console.error(e.message);throw e;}
+          const old=net.Socket.prototype.connect;
+          net.Socket.prototype.connect=function(...a){
+            const first=Array.isArray(a[0])?a[0][0]:a[0];
+            if(first && typeof first==='object'){
+              if(!first.path&&!allowed(first.host??first.hostname??'localhost'))deny(first.host??first.hostname);
+            }else if(typeof first==='number'){
+              if(typeof a[1]==='string'&&!allowed(a[1]))deny(a[1]);
+            }
+            return old.apply(this,a);
+          };
+          '@
+          [IO.File]::WriteAllText($guard,($guardText.Replace("`r`n","`n")+[char]10),$utf8)
+          RequireHash $guard 'bf8a82ec7808455e5ddce6b19795e1483efad2707ac50afc81c666cf5e4d90b0'
+          $env:HTTP_PROXY='http://127.0.0.1:9';$env:HTTPS_PROXY=$env:HTTP_PROXY;$env:ALL_PROXY=$env:HTTP_PROXY;$env:NO_PROXY='localhost,127.0.0.1,::1'
+          $env:GLOBAL_AGENT_HTTP_PROXY=$env:HTTP_PROXY;$env:GLOBAL_AGENT_HTTPS_PROXY=$env:HTTP_PROXY;$env:GLOBAL_AGENT_NO_PROXY=$env:NO_PROXY
+          $env:ELECTRON_GET_USE_PROXY='1';$env:NODE_USE_ENV_PROXY='1'
+          $env:NPM_CONFIG_OFFLINE='true';$env:PNPM_CONFIG_OFFLINE='true';$env:CARGO_NET_OFFLINE='true';$env:ELECTRON_DOWNLOAD_CACHE_MODE='1'
+          $env:NODE_OPTIONS='--max-old-space-size=4096 --require="'+$guard+'"'
+          $env:ORCA_REQUIRE_ORCAD_TEMPLATE='1'
+          $env:ORCA_REUSE_PREPARED_NATIVE_RUNTIME='1'
+          $env:npm_config_devdir=$gypCache;$env:npm_config_nodedir=$versionRoot
+          $env:NPM_CONFIG_BUILD_FROM_SOURCE='true'
+          $env:CSC_IDENTITY_AUTO_DISCOVERY='false'
+          $env:GIT_CONFIG_COUNT='1';$env:GIT_CONFIG_KEY_0='http.proxy';$env:GIT_CONFIG_VALUE_0=$env:HTTP_PROXY
+          # The established source is clean and all Phase I native tooling is already present.
+          if(-not (RunPhase 'stage2-complete-nine-template' $node @($qualification,'compose',$src,$stage2,$seven) $src 12)){throw 'Actual source/external composition failed'}
+          $fullNine=$true
+          if(-not (RunPhase 'stage2-strict-pnpm' $pnpm @('--workspace-root','exec','pwd') $src 3)){throw 'Original strict workspace gate refused'}
+          if(-not (RunPhase 'stage2-original-seven-preflight' $node @($qualification,'preflight',$src,$stage2,$seven) $src 4)){throw 'Original preflight refused'}
+          Check-Locks
+          $electronDist=Join-Path $src 'node_modules/electron/dist'
+          $electronExe=Join-Path $electronDist 'electron.exe'
+          if((Get-Content -Raw -LiteralPath (Join-Path $electronDist 'version')).Trim() -cne '45.4.1'){throw 'Electron installed version drift'}
+          Write-Host ('EXACT_PHASE1_ELECTRON '+(Get-FileHash -LiteralPath $electronExe).Hash)
+          $config=Join-Path $stage2 'original-with-audit-exclusion.cjs'
+          [IO.File]::WriteAllText($config,@'
+          'use strict'
+          const A=require('node:assert/strict'),P=require('node:path')
+          const original=require(P.join(process.cwd(),'config/electron-builder.config.cjs'))
+          A(Array.isArray(original.files));A.equal(original.publish,null)
+          const local={...original,files:[...original.files,'!work{,/**/*}']}
+          for(const k of ['beforePack','afterPack','beforeBuild','win','nsis','publish','forceCodeSigning','asarUnpack','extraResources'])A.strictEqual(local[k],original[k])
+          A.deepEqual(local.files.slice(0,-1),original.files)
+          module.exports=local
+          '@+[char]10,$utf8)
+          $pack=Join-Path $stage2 'pack'
+          $installer=Join-Path $stage2 'installer'
+          $builder=Join-Path $src 'node_modules/electron-builder/cli.js'
+          if(-not (RunPhase 'stage2-real-original-before-after-pack' $node @($builder,'--config',$config,'--win','--x64','--dir','--publish','never',('-c.electronDist='+$electronDist),('-c.directories.output='+$pack)) $src 22)){throw 'Actual original directory packaging failed'}
+          Assert-PinnedRust;Check-Locks
+          if(-not (RunPhase 'stage2-packaged-inventory' $node @($qualification,'inventory',$src,$stage2,$seven) $src 8)){throw 'Actual packaged closure/inventory failed'}
+          if(-not (RunPhase 'stage2-original-nsis' $node @($builder,'--config',$config,'--win','nsis','--x64','--prepackaged',(Join-Path $pack 'win-unpacked'),'--publish','never',('-c.electronDist='+$electronDist),('-c.directories.output='+$installer)) $src 12)){throw 'Actual NSIS failed'}
+          $setup=Join-Path $installer 'orca-windows-setup.exe'
+          $outer=Get-AuthenticodeSignature -LiteralPath $setup
+          if($outer.Status -ne 'NotSigned'){throw ('Unexpected setup signature state: '+$outer.Status)}
+          Write-Host 'ACTUAL_SETUP_AUTHENTICODE NotSigned (no signer or signing service used)'
+          if(-not (RunPhase 'stage2-installer-extract-integrity' $node @($qualification,'verify',$src,$stage2,$seven) $src 15)){throw 'Actual NSIS embedded archive verification failed'}
+          $facts=Get-Content -Raw -LiteralPath (Join-Path $stage2 'setup-result.json')|ConvertFrom-Json
+          RequireHash $setup $facts.sha256
+          if(-not $facts.exactFileHashes -or -not $facts.logical381 -or $facts.installerExecuted -or $facts.realInstallAccepted -or $facts.signed -or $facts.artifactUploaded -or $facts.published){throw 'Stage II evidence is incomplete or beyond authorization'}
+          foreach($archive in $approvedArchives){RequireHash $archive.path $archive.sha}
+          RequireHash $approved66 'afd3bcb089e8583daaec90c4cea8a65f5c69efb520d5f547ab47684cdc92b9e5'
+          RequireHash $seven '223B873C50380FE9A39F1A22B6ABF8D46DB506E1C08D08312902F6F3CD1F7AC3'
+          Check-Locks
+          $fullNSIS=$true
+          Record 'stage2-final-unsigned-proof' 0 ('actual setup bytes='+$facts.bytes+' SHA256='+$facts.sha256+' extracted files='+$facts.files+'; unsigned; no install, other platform runtime, signing, upload or publish')
             if($nativeReady){Assert-PinnedRust}
             Check-Locks
             Native 'git.exe' @('-C',$src,'diff','--exit-code','--','package.json','pnpm-lock.yaml','pnpm-workspace.yaml','mobile/package.json','mobile/pnpm-lock.yaml','mobile/pnpm-workspace.yaml','native/orca-sidecar/Cargo.lock','native/orca-terminal-host/Cargo.lock','native/windows-agent-hook/Cargo.lock','native/windows-cli-launcher/Cargo.lock')
@@ -411,22 +1159,21 @@ jobs:
           } finally {
             $summary=[ordered]@{
               source=$sourceSha; tree=$sourceTree; workflow=$env:GITHUB_WORKFLOW_SHA; runner=$env:RUNNER_ENVIRONMENT
-              mode='local_only'; requestedPlatform='win32-x64'; fullNineSlot=$false; fullNSIS=$false
-              officialOtherTargetInputsDownloaded=0; artifactUploaded=$false; signed=$false; published=$false
-              status='windows local qualification only, not a release result'
+              mode='local_only'; requestedPlatform='win32-x64'; fullNineSlot=$fullNine; fullNSIS=$fullNSIS; otherTargetRuntimeExecuted=$false; realInstallAccepted=$false
+              fourApprovedArchivesVerified=$officialCount; thirdPartyLogicalComponents= $(if($fullNine){66}else{0}); artifactUploaded=$false; signed=$false; published=$false
+              status='Windows logs-only qualification; third-party components not rebuilt; not SignPath or release acceptance'
               stages=$results.ToArray()
             }
             Write-Host ($summary|ConvertTo-Json -Depth 8)
             if ($env:GITHUB_STEP_SUMMARY) {
-              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value @('### Windows local-only qualification','','Exact public b42 source; no artifact upload, signing, release or other-platform input. Full nine-slot template and NSIS explicitly NOT RUN.','','| Stage | Exit |','|---|---|')
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value @('### Windows local-only qualification','','Exact public b42 source; no artifact upload, signing, release or actual installation. Full nine-slot and NSIS evidence only if corresponding receipts pass; 66 unchanged upstream logical components are external and other-platform execution is not verified.','','| Stage | Exit |','|---|---|')
               foreach($r in $results){Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ('| '+$r.stage+' | '+$r.exit+' |')}
             }
           }
-          $required=@('source','pinned-host-tools','native-host-prerequisites','root-locked-install','rebuild-locked-bun','original-workspace-build','mobile-frozen-install','strict-cli','typecheck-ci','typecheck-e2e','mobile-typecheck','mobile-test-typecheck','original-product-javascript','original-electron-native-runtime','original-product-host-build','win32-x64-real-native-prebuild','win32-x64-slot-require','win32-x64-slot-smoke','win32-x64-partial-template','win32-x64-partial-template-integrity','unchanged-source-locks')
+          $required=@('source','pinned-host-tools','native-host-prerequisites','root-locked-install','rebuild-locked-bun','original-workspace-build','mobile-frozen-install','strict-cli','typecheck-ci','typecheck-e2e','mobile-typecheck','mobile-test-typecheck','original-product-javascript','original-electron-native-runtime','original-product-host-build','win32-x64-real-native-prebuild','win32-x64-slot-require','win32-x64-slot-smoke','win32-x64-partial-template','win32-x64-partial-template-integrity','stage2-approved-downloads','stage2-complete-nine-template','stage2-strict-pnpm','stage2-original-seven-preflight','stage2-real-original-before-after-pack','stage2-packaged-inventory','stage2-original-nsis','stage2-installer-extract-integrity','stage2-final-unsigned-proof','unchanged-source-locks')
           $bad=@($results | Where-Object {$_.exit -ne 0})
           $missing=@($required | Where-Object { $name=$_; @($results|Where-Object {$_.stage -ceq $name}).Count -ne 1 })
           $unexpected=@($results|Where-Object {$_.stage -cnotin $required})
           if($missing.Count){Write-Host ('Missing or duplicate mandatory receipts: '+($missing -join ', '))}
           if($unexpected.Count){Write-Host ('Unexpected/incomplete receipts: '+(($unexpected|ForEach-Object {$_.stage}) -join ', '))}
           if($bad.Count -gt 0 -or $missing.Count -gt 0 -or $unexpected.Count -gt 0){throw 'One or more real qualification stages failed, missing, duplicated or protected; see actual stage receipts'}
-          
