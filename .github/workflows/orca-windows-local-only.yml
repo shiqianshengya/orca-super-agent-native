@@ -1101,7 +1101,11 @@ jobs:
           $env:GLOBAL_AGENT_HTTP_PROXY=$env:HTTP_PROXY;$env:GLOBAL_AGENT_HTTPS_PROXY=$env:HTTP_PROXY;$env:GLOBAL_AGENT_NO_PROXY=$env:NO_PROXY
           $env:ELECTRON_GET_USE_PROXY='1';$env:NODE_USE_ENV_PROXY='1'
           $env:NPM_CONFIG_OFFLINE='true';$env:PNPM_CONFIG_OFFLINE='true';$env:CARGO_NET_OFFLINE='true';$env:ELECTRON_DOWNLOAD_CACHE_MODE='1'
-          $env:NODE_OPTIONS='--max-old-space-size=4096 --require="'+$guard+'"'
+          # Node's NODE_OPTIONS argument tokenizer interprets backslashes inside quotes as escapes.
+          # Keep the exact hashed guard path, spelling its Windows absolute path with forward slashes.
+          $guardNodePath=$guard.Replace('\','/')
+          if(-not [IO.Path]::IsPathFullyQualified($guardNodePath) -or -not (Test-Path -LiteralPath $guardNodePath -PathType Leaf)){throw 'Node guard path unavailable'}
+          $env:NODE_OPTIONS='--max-old-space-size=4096 --require="'+$guardNodePath+'"'
           $env:ORCA_REQUIRE_ORCAD_TEMPLATE='1'
           $env:ORCA_REUSE_PREPARED_NATIVE_RUNTIME='1'
           $env:npm_config_devdir=$gypCache;$env:npm_config_nodedir=$versionRoot
