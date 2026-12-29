@@ -182,24 +182,25 @@ jobs:
             Write-Host ('WORKFLOW_IDENTITY commit='+$wfHead+' blob='+$wfBlob)
             Native 'git.exe' @('init','-q',$src)
             Native 'git.exe' @('-C',$src,'-c','credential.helper=','-c','http.followRedirects=false','fetch','--no-tags','--depth=1',$sourceRepo,$sourceSha)
-            Native 'git.exe' @('-C',$src,'-c','core.autocrlf=false','checkout','--detach','FETCH_HEAD')
+            Native 'git.exe' @('-C',$src,'config','--local','core.autocrlf','false')
+            Native 'git.exe' @('-C',$src,'checkout','--detach','FETCH_HEAD')
             $head=(& git.exe -C $src rev-parse HEAD).Trim(); if($LASTEXITCODE -ne 0 -or $head -cne $sourceSha){throw 'Source commit mismatch'}
             $tree=(& git.exe -C $src rev-parse 'HEAD^{tree}').Trim(); if($LASTEXITCODE -ne 0 -or $tree -cne $sourceTree){throw 'Source tree mismatch'}
             $dirty=@(& git.exe -C $src status --porcelain -uno);if($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0){throw 'Tracked source not clean'}
             Write-Host ('SOURCE_IDENTITY source='+$head+' tree='+$tree+' repo='+$sourceRepo)
             $locks=[ordered]@{
-              'package.json'='AC902869D175F58245BE5636BC66D34808C01401F857690D1EA4C49A8FB3BD2B'
-              'pnpm-lock.yaml'='850A71AA69868656A5B4B648A6258674CCD2927D4AE5D5B7E6FAEEF70D842AA9'
-              'pnpm-workspace.yaml'='53BB2F1051DD8B0CAB774C791A833B8632104E6128E9141150456FD502C58A75'
-              'mobile/package.json'='23D7E76A5AA3BFD5765A13CC1B22603122B1925D3EBE6E2DEAC0A16EF58DB10E'
-              'mobile/pnpm-lock.yaml'='F516EE26A1EBDB2AC977D2CB292CDD8B231D3D7700A4FC8A5556B232513A4449'
-              'mobile/pnpm-workspace.yaml'='855887E84FCB09198EDD0A18BC19676D4C0A99B112F27299495FF00BECEC85BF'
-              'config/.bun-version'='0B1E1BF78C370C12EED1B46C8CD384B68971522E7B5F8388BDB7F09212C987F8'
+              'package.json'='B828B29A3090C8C481F827B79D71CCC02CD359747E02BC15C516DD72A513E61E'
+              'pnpm-lock.yaml'='4495C43D6FB02BD937F995A94A2A499BAD951DA90DB797600683C342020DFD04'
+              'pnpm-workspace.yaml'='9BED6F2E90B57E0C428D797DCF0679FEF5FF7CFF07208C0A0EB979998532A6DE'
+              'mobile/package.json'='2115FCFF53F3AA975BAD90A0EB70E76807540F52F7BC9182CD8F77741A67F958'
+              'mobile/pnpm-lock.yaml'='7D8BA5428B9CAEDAD30B0D03C0DEDD2AC575A3F1FF2147CB16955CC0687C00A2'
+              'mobile/pnpm-workspace.yaml'='652F9F165A0D7F7ADC144588427ED119B50FBE8FDA310B4C87B279A886632A12'
+              'config/.bun-version'='D03D8B268B4171328AC2458CE8CA82D69A1FDE38469D4E4FAAE4F8FA8D8A5E35'
               'src/shared/node-runtime/node-runtime-pin.ts'='9050EE00932BFEDE3CD67A98FE16E68FA127B8A6919B4FFBD0552B280FEDBA8D'
-              'native/orca-sidecar/Cargo.lock'='FA5C36B2C0F3EC0E4A04D5E1E0CCEEB1326CD63426C61AAD7C46517314B8A544'
-              'native/orca-terminal-host/Cargo.lock'='693584B8C4EA54449B6E171AD3DF2B4980E57E251D08E978F051B83E7714346C'
-              'native/windows-agent-hook/Cargo.lock'='AEC72FE5FC0D423D14A0AD6DF760AEF566372FA2752891BA576B647B0E84A368'
-              'native/windows-cli-launcher/Cargo.lock'='4685C085DB39794E2AE1D860D0AD4246B170336147ED61C6A9C2060DBBB4CC09'
+              'native/orca-sidecar/Cargo.lock'='DE9E17C13E7F1C596C3C741C668DFD10224851720B8BBA170C34A8CDE41BA537'
+              'native/orca-terminal-host/Cargo.lock'='FB7528405A194585405E4808202246CB0DC6101F3F4E09F533A2A2B181C929FD'
+              'native/windows-agent-hook/Cargo.lock'='F216C8FDBF4CF6F356CBC367E523A20DE1876A404D81B8A8040C74B3715F024A'
+              'native/windows-cli-launcher/Cargo.lock'='7EB238EC2F72A9643E5ACC01BA64BCE922D12D62975596EDF163D94599E55A25'
             }
             function Check-Locks { foreach($item in $locks.GetEnumerator()){RequireHash (Join-Path $src $item.Key) $item.Value} }
             Check-Locks
