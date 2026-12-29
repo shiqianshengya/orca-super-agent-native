@@ -136,8 +136,8 @@ jobs:
             $si.FileName=$Program; $si.WorkingDirectory=$Cwd; $si.UseShellExecute=$false
             $si.RedirectStandardOutput=$true; $si.RedirectStandardError=$true; $si.CreateNoWindow=$true
             foreach($arg in $Argv){ $si.ArgumentList.Add($arg) }
-            foreach($name in @('GITHUB_ENV','GITHUB_OUTPUT','GITHUB_PATH','GITHUB_STEP_SUMMARY','GITHUB_STATE','ACTIONS_RUNTIME_TOKEN','ACTIONS_ID_TOKEN_REQUEST_TOKEN','ACTIONS_ID_TOKEN_REQUEST_URL','ACTIONS_CACHE_URL','ACTIONS_RESULTS_URL','GH_TOKEN','GITHUB_TOKEN')) {
-              $null=$si.Environment.Remove($name)
+            foreach($environmentKey in @('GITHUB_ENV','GITHUB_OUTPUT','GITHUB_PATH','GITHUB_STEP_SUMMARY','GITHUB_STATE','ACTIONS_RUNTIME_TOKEN','ACTIONS_ID_TOKEN_REQUEST_TOKEN','ACTIONS_ID_TOKEN_REQUEST_URL','ACTIONS_CACHE_URL','ACTIONS_RESULTS_URL','GH_TOKEN','GITHUB_TOKEN')) {
+              $null=$si.Environment.Remove($environmentKey)
             }
             $p=[Diagnostics.Process]::new();$p.StartInfo=$si
             $out=[IO.File]::Open($outPath,[IO.FileMode]::CreateNew);$err=[IO.File]::Open($errPath,[IO.FileMode]::CreateNew)
@@ -153,7 +153,7 @@ jobs:
                 }
               }
               $p.WaitForExit()
-              $copyOut.GetAwaiter().GetResult();$copyErr.GetAwaiter().GetResult();$actual=$p.ExitCode
+              $null=$copyOut.GetAwaiter().GetResult();$null=$copyErr.GetAwaiter().GetResult();$actual=$p.ExitCode
             } catch {
               $abort='guard/child handling failure: '+$_.Exception.Message
               if($started -and -not $p.HasExited){$p.Kill($true);$p.WaitForExit()}
@@ -277,27 +277,50 @@ jobs:
                 $command=Get-Command $name -ErrorAction Stop
                 Write-Host ("HOST_TOOL {0} path={1} version={2} SHA256={3}" -f $name,$command.Source,(Get-Item -LiteralPath $command.Source).VersionInfo.FileVersion,(Get-FileHash -LiteralPath $command.Source).Hash)
               }
-              # Only use exact already present Rust toolchain; never implicitly install or update it.
+              # Official source release uses installed stable; this qualification is not bit reproducibility.
               $rustup = (Get-Command rustup.exe -ErrorAction Stop).Source
+              $stableLabel='stable-x86_64-pc-windows-msvc'
               $listed=@(& $rustup toolchain list)
               if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate preinstalled Rust toolchains' }
-              $rustc=$null;$cargo=$null;$selectedToolchain=$null
-              foreach($entry in $listed) {
-                $label=($entry.Trim() -split '\s+')[0]
-                if($label -notmatch '^(1\.101\.0|stable)-x86_64-pc-windows-msvc$'){continue}
-                $candidateRust=(& $rustup which rustc --toolchain $label).Trim()
-                if($LASTEXITCODE -ne 0){continue}
-                if((& $candidateRust --version) -notmatch '^rustc 1\.101\.0 ' -or $LASTEXITCODE -ne 0){continue}
-                $candidateCargo=(& $rustup which cargo --toolchain $label).Trim()
-                if($LASTEXITCODE -ne 0 -or (& $candidateCargo --version) -notmatch '^cargo 1\.101\.0 '){continue}
-                $rustc=$candidateRust;$cargo=$candidateCargo;$selectedToolchain=$label;break
+              $installed=@($listed | Where-Object {($_.Trim() -split '\s+')[0] -ceq $stableLabel})
+              if($installed.Count -ne 1){throw 'Exactly one preinstalled stable x64 toolchain must exist; no download/update'}
+              $rustc=(& $rustup which rustc --toolchain $stableLabel).Trim()
+              if($LASTEXITCODE -ne 0){throw 'No preinstalled stable rustc'}
+              $cargo=(& $rustup which cargo --toolchain $stableLabel).Trim()
+              if($LASTEXITCODE -ne 0){throw 'No preinstalled stable cargo'}
+              $rustBin=Split-Path -Parent (Get-Item -LiteralPath $rustc -ErrorAction Stop).FullName
+              if((Split-Path -Parent (Get-Item -LiteralPath $cargo -ErrorAction Stop).FullName) -cne $rustBin -or
+                 (Split-Path -Leaf (Split-Path -Parent $rustBin)) -cne $stableLabel -or
+                 (Split-Path -Leaf $rustBin) -cne 'bin'){throw 'Stable compiler and Cargo must share the same identified toolchain directory'}
+              function Inspect-RustVersion([string]$Executable) {
+                $lines=@(& $Executable --version --verbose)
+                if($LASTEXITCODE -ne 0){throw 'Cannot identify Rust tool'}
+                $release=@($lines|Where-Object {$_ -cmatch '^release: \d+\.\d+\.\d+$'})
+                $hostLine=@($lines|Where-Object {$_ -ceq 'host: x86_64-pc-windows-msvc'})
+                if($release.Count -ne 1 -or $hostLine.Count -ne 1){throw 'Stable Rust tool release or Windows x64 MSVC host is unproven'}
+                return [ordered]@{version=$release[0].Substring(9);verbose=$lines}
               }
-              if(-not $selectedToolchain){throw 'Pinned Rust 1.101.0 x64 is not present on this runner; no automatic download'}
-              $env:RUSTUP_TOOLCHAIN=$selectedToolchain
-              Write-Host ("HOST_TOOL rustc {0} SHA256={1}" -f (& $rustc --version),(Get-FileHash -LiteralPath $rustc).Hash)
-              Write-Host ("HOST_TOOL cargo {0} SHA256={1}" -f (& $cargo --version),(Get-FileHash -LiteralPath $cargo).Hash)
+              $rustInfo=Inspect-RustVersion $rustc;$cargoInfo=Inspect-RustVersion $cargo
+              if($rustInfo.version -cne $cargoInfo.version -or [version]$rustInfo.version -lt [version]'1.85.0'){
+                throw 'Rust and Cargo releases do not match or edition2024 support is absent'
+              }
+              $rustHash=(Get-FileHash -LiteralPath $rustc).Hash;$cargoHash=(Get-FileHash -LiteralPath $cargo).Hash
+              $env:PATH=$rustBin+';'+$env:PATH
+              $env:RUSTUP_TOOLCHAIN=$stableLabel
+              $env:RUSTC=$rustc;$env:CARGO=$cargo
+              function Assert-PinnedRust {
+                if((Get-Command rustc.exe -ErrorAction Stop).Source -cne $rustc -or
+                   (Get-Command cargo.exe -ErrorAction Stop).Source -cne $cargo -or
+                   $env:RUSTC -cne $rustc -or $env:CARGO -cne $cargo -or
+                   $env:RUSTUP_TOOLCHAIN -cne $stableLabel){throw 'Observed Rust toolchain identity changed'}
+                RequireHash $rustc $rustHash
+                RequireHash $cargo $cargoHash
+              }
+              Assert-PinnedRust
+              Write-Host ("HOST_TOOL rustc {0} path={1} SHA256={2}" -f ($rustInfo.verbose -join '; '),$rustc,$rustHash)
+              Write-Host ("HOST_TOOL cargo {0} path={1} SHA256={2}" -f ($cargoInfo.verbose -join '; '),$cargo,$cargoHash)
               $nativeReady=$true
-              Record 'native-host-prerequisites' 0 ('VS '+$env:VisualStudioVersion+' SDK '+$env:WindowsSDKVersion+' exact installed Rust 1.101.0')
+              Record 'native-host-prerequisites' 0 ('VS '+$env:VisualStudioVersion+' SDK '+$env:WindowsSDKVersion+' observed preinstalled stable Rust '+$rustInfo.version+' x64; no download/update')
             }catch {
               Record 'native-host-prerequisites' 125 $_.Exception.Message
             }
@@ -327,6 +350,7 @@ jobs:
               $javascriptOK=RunPhase 'original-product-javascript' $pnpm @('run','build:release:javascript') $src 18
             }else{$javascriptOK=$false; Record 'original-product-javascript' 125 'required prior stage unavailable'}
             if($nativeReady -and $workspaceOK) {
+              Assert-PinnedRust
               # Explicit pinned Electron headers for Electron-side native rebuild.
               $headers=Join-Path $tools 'electron-headers.tgz';$nodeLib=Join-Path $tools 'electron-node.lib'
               Get-Pinned 'https://electronjs.org/headers/v45.4.1/node-v45.4.1-headers.tar.gz' $headers '9eb7baab5d8bee54ca5c8af7a12295ab019c412e49457a07ed27fab6c92447f5' 'SHA256' @('electronjs.org','www.electronjs.org','artifacts.electronjs.org')
@@ -348,12 +372,15 @@ jobs:
               [IO.File]::WriteAllText((Join-Path $versionRoot 'installVersion'),'11',$utf8)
               $env:npm_config_nodedir=$versionRoot;$env:npm_config_devdir=$gypCache
               $electronOK=RunPhase 'original-electron-native-runtime' $node @('config/scripts/native-build/node-addons/rebuild-native-deps.mjs') $src 18
+              Assert-PinnedRust
               if($electronOK -and $javascriptOK) {
                 $hostOK=RunPhase 'original-product-host-build' $pnpm @('run','build:release:host') $src 15
               }else{$hostOK=$false;Record 'original-product-host-build' 125 'Electron native runtime or JavaScript output unavailable'}
+              Assert-PinnedRust
               $env:npm_config_nodedir=$null;$env:npm_config_devdir=$null
               # Separate remote Node24.22.3 target; original source downloads and verifies its pin & headers.
               $slotOK=RunPhase 'win32-x64-real-native-prebuild' $node @('--disable-warning=MODULE_TYPELESS_PACKAGE_JSON','config/scripts/orcad-distribution/prebuilds/build-orcad-prebuilds.mjs','--slot=win32-x64') $src 18
+              Assert-PinnedRust
               if($slotOK){
                 $requireSlotOK=RunPhase 'win32-x64-slot-require' $node @('--disable-warning=MODULE_TYPELESS_PACKAGE_JSON','config/scripts/orcad-distribution/prebuilds/build-orcad-prebuilds.mjs','--require-slots=win32-x64') $src 3
                 $smokeOK=RunPhase 'win32-x64-slot-smoke' $node @('--disable-warning=MODULE_TYPELESS_PACKAGE_JSON','config/scripts/orcad-distribution/prebuilds/build-orcad-prebuilds.mjs','--slot=win32-x64','--smoke') $src 7
@@ -375,6 +402,7 @@ jobs:
               Record 'win32-x64-real-native-prebuild' 125 'native host prerequisite unavailable'
               Record 'win32-x64-partial-template' 125 'native host prerequisite unavailable'
             }
+            if($nativeReady){Assert-PinnedRust}
             Check-Locks
             Native 'git.exe' @('-C',$src,'diff','--exit-code','--','package.json','pnpm-lock.yaml','pnpm-workspace.yaml','mobile/package.json','mobile/pnpm-lock.yaml','mobile/pnpm-workspace.yaml','native/orca-sidecar/Cargo.lock','native/orca-terminal-host/Cargo.lock','native/windows-agent-hook/Cargo.lock','native/windows-cli-launcher/Cargo.lock')
             Record 'unchanged-source-locks' 0 'verified after all executed phases'
