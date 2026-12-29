@@ -1,0 +1,403 @@
+name: Orca product Windows x64 local-only qualification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: orca-product-windows-local-only
+  cancel-in-progress: false
+jobs:
+  windows-local-only:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Pin public source and run genuine Windows local qualification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          Set-StrictMode -Version Latest
+          $sourceSha = 'e6d773d25a4aeeb2473d216e435d532cfb0c41bb'
+          $sourceTree = 'd8b3394e227cc886c4cc9080bd2e4cee848a3946'
+          $sourceRepo = 'https://github.com/shiqianshengya/orca-super-agent.git'
+          $workflowRepo = 'https://github.com/shiqianshengya/orca-super-agent-native.git'
+          $workflowPath = '.github/workflows/orca-windows-local-only.yml'
+          $expectedWorkflowRef = 'shiqianshengya/orca-super-agent-native/' + $workflowPath + '@refs/heads/main'
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+              $env:GITHUB_REPOSITORY -cne 'shiqianshengya/orca-super-agent-native' -or
+              $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_WORKFLOW_REF -cne $expectedWorkflowRef -or
+              $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or
+              $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Wrong immutable manual workflow/repository/reference or runner'
+          }
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          $env:GIT_CONFIG_GLOBAL = 'NUL'
+          foreach ($name in @(
+              'GH_TOKEN','GITHUB_TOKEN','CSC_LINK','WIN_CSC_LINK','CSC_KEY_PASSWORD',
+              'WIN_CSC_KEY_PASSWORD','SIGNPATH_API_TOKEN','ORCA_WIN_UNINSTALLER_SIGNED_PATH',
+              'ORCA_WIN_UNINSTALLER_EXPORT_PATH','ORCA_WIN_HOURLY','ORCA_WIN_ADHOC',
+              'ORCA_MAC_RELEASE','ORCA_MAC_HOURLY','ORCA_MAC_ADHOC','ORCA_BUILD_IDENTITY',
+              'ORCA_POSTHOG_WRITE_KEY','ORCA_DIAGNOSTICS_TOKEN_URL','ORCA_E2E_BUILD',
+              'GIT_ASKPASS','SSH_ASKPASS','ELECTRON_BUILDER_BINARIES_MIRROR',
+              'ELECTRON_BUILDER_BINARIES_DOWNLOAD_OVERRIDE_URL','ELECTRON_OVERRIDE_DIST_PATH',
+              'ORCA_REUSE_PREPARED_NATIVE_RUNTIME','ORCA_ORCAD_PREBUILT_SLOTS_DIR',
+              'ORCA_UNIT_MODULE_CACHE_PATH','ORCA_ORCAD_STANDALONE_BUN','ORCA_WSL_GUEST_OUT_ROOT')) {
+            [Environment]::SetEnvironmentVariable($name,$null,'Process')
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'orca-product-local-ci'
+          if (Test-Path -LiteralPath $root) { throw 'Fresh isolated run directory required' }
+          $null = New-Item -ItemType Directory -Path $root
+          $log = Join-Path $root 'logs'; $tools = Join-Path $root 'tools'
+          $src = Join-Path $root 'source'; $meta = Join-Path $root 'workflow-object'
+          foreach($folder in @($log,$tools,$src,$meta)) { $null = New-Item -ItemType Directory -Path $folder }
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $results = [Collections.Generic.List[object]]::new()
+          $jobClock = [Diagnostics.Stopwatch]::StartNew()
+          function Record([string]$Name,[int]$Exit,[string]$Detail) {
+            $row = [ordered]@{ stage=$Name; exit=$Exit; detail=$Detail; at=[DateTime]::UtcNow.ToString('o') }
+            $results.Add($row)
+            [IO.File]::AppendAllText((Join-Path $log 'stage-results.jsonl'),($row|ConvertTo-Json -Compress)+[char]10,$utf8)
+            Write-Host ($row|ConvertTo-Json -Compress)
+          }
+          function Native([string]$Program,[string[]]$Argv) {
+            & $Program @Argv
+            if ($LASTEXITCODE -ne 0) { throw ('Native failed: ' + $Program + ' exit=' + $LASTEXITCODE) }
+          }
+          function RequireHash([string]$Path,[string]$Expected,[string]$Algorithm='SHA256') {
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw ('Missing pinned file: ' + $Path) }
+            $actual = (Get-FileHash -LiteralPath $Path -Algorithm $Algorithm).Hash
+            if ($actual -cne $Expected.ToUpperInvariant()) { throw ('Pinned digest mismatch: ' + $Path + ' actual=' + $actual) }
+            Write-Host ("{0} {1} {2}" -f $Algorithm,$actual,$Path)
+          }
+          function Get-Pinned([string]$Uri,[string]$Destination,[string]$Digest,[string]$Algorithm,[string[]]$Hosts) {
+            if (Test-Path -LiteralPath $Destination) { throw 'No reused download cache permitted' }
+            $u = [Uri]::new($Uri); $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $false
+            $client = [Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [TimeSpan]::FromMinutes(4)
+            $deadline=[Threading.CancellationTokenSource]::new([TimeSpan]::FromMinutes(5))
+            try {
+              for($hop=0;$hop -le 3;$hop++) {
+                if ($u.Scheme -cne 'https' -or $u.UserInfo -ne '' -or $u.Port -ne 443 -or
+                    $u.DnsSafeHost -notin $Hosts) { throw ('Unapproved tool download origin: ' + $u.DnsSafeHost) }
+                $response = $client.GetAsync($u,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$deadline.Token).GetAwaiter().GetResult()
+                try {
+                  $status = [int]$response.StatusCode
+                  Write-Host ("Pinned download hop={0} host={1} path={2} status={3}" -f $hop,$u.DnsSafeHost,$u.AbsolutePath,$status)
+                  if ($status -in @(301,302,303,307,308)) {
+                    if ($null -eq $response.Headers.Location) { throw 'Missing redirect location' }
+                    $u = [Uri]::new($u,$response.Headers.Location)
+                    continue
+                  }
+                  if ($status -ne 200) { throw ('Pinned HTTPS status ' + $status) }
+                  $out = [IO.File]::Open($Destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                  try {
+                    $stream=$response.Content.ReadAsStreamAsync($deadline.Token).GetAwaiter().GetResult()
+                    try {
+                      $buffer=[byte[]]::new(65536);$count=[long]0
+                      do {
+                        $read=$stream.ReadAsync($buffer,0,$buffer.Length,$deadline.Token).GetAwaiter().GetResult()
+                        $count+=$read
+                        if($count -gt 100MB){throw 'Pinned archive exceeds 100 MiB limit'}
+                        if($read){$out.Write($buffer,0,$read)}
+                      }while($read -gt 0)
+                    } finally {$stream.Dispose()}
+                  } finally {$out.Dispose()}
+                  RequireHash $Destination $Digest $Algorithm
+                  return
+                } finally { $response.Dispose() }
+              }
+              throw 'Pinned tool download redirect limit exceeded'
+            } finally { $deadline.Dispose(); $client.Dispose(); $handler.Dispose() }
+          }
+          function SafeTar([string]$Archive,[string]$Folder) {
+            if (Test-Path -LiteralPath $Folder) { throw 'Archive destination already exists' }
+            $members = @(& tar.exe -tf $Archive)
+            if ($LASTEXITCODE -ne 0 -or $members.Count -eq 0) { throw 'Cannot list pinned archive' }
+            foreach($item in $members) {
+              if ($item -match '(^/|^\\\\|:|\\|(^|/)\.\.(/|$)|[\x00-\x1f])') { throw ('Unsafe archive member: ' + $item) }
+            }
+            $null=New-Item -ItemType Directory -Path $Folder
+            Native 'tar.exe' @('-xf',$Archive,'-C',$Folder)
+          }
+          function FreeKiB { [long](Get-CimInstance -ClassName Win32_OperatingSystem).FreePhysicalMemory }
+          function RunPhase([string]$Name,[string]$Program,[string[]]$Argv,[string]$Cwd,[int]$LimitMinutes,[long]$StartReserve=6291456) {
+            $remaining = 85 - $jobClock.Elapsed.TotalMinutes
+            if ($remaining -lt 1) { Record $Name 125 'global qualification reserve elapsed'; return $false }
+            $effectiveLimit = [Math]::Min($LimitMinutes,$remaining)
+            $begin = FreeKiB
+            if ($begin -lt $StartReserve) { Record $Name 125 ('protected start reserve unavailable: '+$begin); return $false }
+            $outPath=Join-Path $log ($Name+'.stdout.log'); $errPath=Join-Path $log ($Name+'.stderr.log')
+            $si=[Diagnostics.ProcessStartInfo]::new()
+            $si.FileName=$Program; $si.WorkingDirectory=$Cwd; $si.UseShellExecute=$false
+            $si.RedirectStandardOutput=$true; $si.RedirectStandardError=$true; $si.CreateNoWindow=$true
+            foreach($arg in $Argv){ $si.ArgumentList.Add($arg) }
+            foreach($name in @('GITHUB_ENV','GITHUB_OUTPUT','GITHUB_PATH','GITHUB_STEP_SUMMARY','GITHUB_STATE','ACTIONS_RUNTIME_TOKEN','ACTIONS_ID_TOKEN_REQUEST_TOKEN','ACTIONS_ID_TOKEN_REQUEST_URL','ACTIONS_CACHE_URL','ACTIONS_RESULTS_URL','GH_TOKEN','GITHUB_TOKEN')) {
+              $null=$si.Environment.Remove($name)
+            }
+            $p=[Diagnostics.Process]::new();$p.StartInfo=$si
+            $out=[IO.File]::Open($outPath,[IO.FileMode]::CreateNew);$err=[IO.File]::Open($errPath,[IO.FileMode]::CreateNew)
+            $clock=[Diagnostics.Stopwatch]::StartNew();$min=$begin;$abort=$null;$actual=1;$started=$false
+            try {
+              if (-not $p.Start()){throw 'child start failed'};$started=$true
+              $copyOut=$p.StandardOutput.BaseStream.CopyToAsync($out);$copyErr=$p.StandardError.BaseStream.CopyToAsync($err)
+              while (-not $p.HasExited) {
+                Start-Sleep -Milliseconds 500
+                $free=FreeKiB; if ($free -lt $min){$min=$free}
+                if ($free -lt 1572864 -or $clock.Elapsed.TotalMinutes -gt $effectiveLimit) {
+                  $abort='memory reserve or phase timeout'; if(-not $p.HasExited){$p.Kill($true)};break
+                }
+              }
+              $p.WaitForExit()
+              $copyOut.GetAwaiter().GetResult();$copyErr.GetAwaiter().GetResult();$actual=$p.ExitCode
+            } catch {
+              $abort='guard/child handling failure: '+$_.Exception.Message
+              if($started -and -not $p.HasExited){$p.Kill($true);$p.WaitForExit()}
+            } finally { $clock.Stop();$out.Dispose();$err.Dispose();$p.Dispose() }
+            $exit=if($abort){125}else{$actual}
+            $marker=[Guid]::NewGuid().ToString('N')
+            Write-Host ('::stop-commands::'+$marker)
+            try {
+            foreach($raw in @($outPath,$errPath)) {
+              $size=(Get-Item -LiteralPath $raw).Length
+              Write-Host ("RAW {0} bytes={1} SHA256={2}" -f (Split-Path -Leaf $raw),$size,(Get-FileHash -LiteralPath $raw).Hash)
+              if($size -le 20MB){ Get-Content -LiteralPath $raw | ForEach-Object { Write-Host $_ } }
+              else { Write-Host 'RAW TOO LARGE: only final 200 lines retained in run log; no artifact transfer authorized';Get-Content -LiteralPath $raw -Tail 200 | ForEach-Object { Write-Host $_ } }
+            }
+            } finally { Write-Host ('::'+$marker+'::') }
+            Record $Name $exit ("actualChildExit={0}; abort={1}; physicalStartKiB={2}; minFreeKiB={3}; seconds={4}" -f $actual,$abort,$begin,$min,$clock.Elapsed.TotalSeconds)
+            return ($exit -eq 0)
+          }
+          try {
+            Native 'git.exe' @('init','-q',$meta)
+            Native 'git.exe' @('-C',$meta,'-c','credential.helper=','-c','http.followRedirects=false','fetch','--no-tags','--depth=1',$workflowRepo,$env:GITHUB_WORKFLOW_SHA)
+            $wfHead=(& git.exe -C $meta rev-parse FETCH_HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $wfHead -cne $env:GITHUB_WORKFLOW_SHA) { throw 'Workflow commit mismatch' }
+            $wfBlob=(& git.exe -C $meta rev-parse ($wfHead+':'+$workflowPath)).Trim()
+            if ($LASTEXITCODE -ne 0 -or $wfBlob -notmatch '^[0-9a-f]{40}$') { throw 'Workflow blob not proven' }
+            Write-Host ('WORKFLOW_IDENTITY commit='+$wfHead+' blob='+$wfBlob)
+            Native 'git.exe' @('init','-q',$src)
+            Native 'git.exe' @('-C',$src,'-c','credential.helper=','-c','http.followRedirects=false','fetch','--no-tags','--depth=1',$sourceRepo,$sourceSha)
+            Native 'git.exe' @('-C',$src,'-c','core.autocrlf=false','checkout','--detach','FETCH_HEAD')
+            $head=(& git.exe -C $src rev-parse HEAD).Trim(); if($LASTEXITCODE -ne 0 -or $head -cne $sourceSha){throw 'Source commit mismatch'}
+            $tree=(& git.exe -C $src rev-parse 'HEAD^{tree}').Trim(); if($LASTEXITCODE -ne 0 -or $tree -cne $sourceTree){throw 'Source tree mismatch'}
+            $dirty=@(& git.exe -C $src status --porcelain -uno);if($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0){throw 'Tracked source not clean'}
+            Write-Host ('SOURCE_IDENTITY source='+$head+' tree='+$tree+' repo='+$sourceRepo)
+            $locks=[ordered]@{
+              'package.json'='AC902869D175F58245BE5636BC66D34808C01401F857690D1EA4C49A8FB3BD2B'
+              'pnpm-lock.yaml'='850A71AA69868656A5B4B648A6258674CCD2927D4AE5D5B7E6FAEEF70D842AA9'
+              'pnpm-workspace.yaml'='53BB2F1051DD8B0CAB774C791A833B8632104E6128E9141150456FD502C58A75'
+              'mobile/package.json'='23D7E76A5AA3BFD5765A13CC1B22603122B1925D3EBE6E2DEAC0A16EF58DB10E'
+              'mobile/pnpm-lock.yaml'='F516EE26A1EBDB2AC977D2CB292CDD8B231D3D7700A4FC8A5556B232513A4449'
+              'mobile/pnpm-workspace.yaml'='855887E84FCB09198EDD0A18BC19676D4C0A99B112F27299495FF00BECEC85BF'
+              'config/.bun-version'='0B1E1BF78C370C12EED1B46C8CD384B68971522E7B5F8388BDB7F09212C987F8'
+              'src/shared/node-runtime/node-runtime-pin.ts'='9050EE00932BFEDE3CD67A98FE16E68FA127B8A6919B4FFBD0552B280FEDBA8D'
+              'native/orca-sidecar/Cargo.lock'='FA5C36B2C0F3EC0E4A04D5E1E0CCEEB1326CD63426C61AAD7C46517314B8A544'
+              'native/orca-terminal-host/Cargo.lock'='693584B8C4EA54449B6E171AD3DF2B4980E57E251D08E978F051B83E7714346C'
+              'native/windows-agent-hook/Cargo.lock'='AEC72FE5FC0D423D14A0AD6DF760AEF566372FA2752891BA576B647B0E84A368'
+              'native/windows-cli-launcher/Cargo.lock'='4685C085DB39794E2AE1D860D0AD4246B170336147ED61C6A9C2060DBBB4CC09'
+            }
+            function Check-Locks { foreach($item in $locks.GetEnumerator()){RequireHash (Join-Path $src $item.Key) $item.Value} }
+            Check-Locks
+            $pkg=Get-Content -Raw -LiteralPath (Join-Path $src 'package.json')|ConvertFrom-Json
+            if ($pkg.packageManager -cne 'pnpm@12.18.0+sha512.9d7882d5dc82147ecfc4e062aa34834e0ad0296710a1837a1115ae012127d36b7109e321ac1598a1dd0a65597681b1e99917e12ed0d749eae91187943363beb3') { throw 'Package manager lock differs' }
+            Record 'source' 0 'public b42 source snapshot; not new product build and not a verified signing lineage'
+            $os=Get-CimInstance Win32_OperatingSystem
+            Write-Host ("RUNNER image={0} imageVersion={1} OS={2} OSVersion={3} RAMKiB={4} freeKiB={5}" -f $env:ImageOS,$env:ImageVersion,$os.Caption,$os.Version,$os.TotalVisibleMemorySize,$os.FreePhysicalMemory)
+            foreach($name in @('git.exe','tar.exe','pwsh.exe')) {
+              $cmd=Get-Command $name -ErrorAction Stop; Write-Host ("HOST_TOOL {0} version={1} SHA256={2}" -f $name,(Get-Item -LiteralPath $cmd.Source).VersionInfo.FileVersion,(Get-FileHash -LiteralPath $cmd.Source).Hash)
+            }
+          
+            $zip=Join-Path $tools 'node.zip'
+            Get-Pinned 'https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip' $zip '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc' 'SHA256' @('nodejs.org')
+            SafeTar $zip (Join-Path $tools 'node')
+            $node=Join-Path $tools 'node/node-v24.24.0-win-x64/node.exe'
+            RequireHash $node '48D1892809AC34D21AED7B21B3FBF6D6A4273B34A6637215E02F2D8FCEFCB38E'
+            $signature=Get-AuthenticodeSignature -FilePath $node
+            if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -cne '7FFDDEF0E34EFEB05B7E98960EE4DC27AAAF4070'){throw 'Pinned Node host signature not valid or identity differs'}
+            if((& $node --version).Trim() -cne 'v24.24.0' -or $LASTEXITCODE -ne 0){throw 'Pinned Node version differs'}
+            $archive=Join-Path $tools 'pnpm.tgz'
+            Get-Pinned 'https://registry.npmjs.org/@pnpm/exe.win32-x64/-/exe.win32-x64-12.18.0.tgz' $archive 'e452648213bb44b4644295b1795132816f57b269cdbb1ccf7d76e0c055821ec172161a439ffbce74bf3c4e84043342ade6281d5b9b3a534fc80c7f03be4b77a6' 'SHA512' @('registry.npmjs.org')
+            SafeTar $archive (Join-Path $tools 'pnpm')
+            $pnpm=Join-Path $tools 'pnpm/package/pnpm.exe'
+            RequireHash $pnpm '914A039DCFDD75A040EEE5BB67A0658F249DDA116C4EB049419A3DA396982D7A'
+            if((& $pnpm --version).Trim() -cne '12.18.0' -or $LASTEXITCODE -ne 0){throw 'Pinned pnpm version differs'}
+            $pyZip=Join-Path $tools 'python.zip'
+            Get-Pinned 'https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip' $pyZip '52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964' 'SHA256' @('www.python.org')
+            SafeTar $pyZip (Join-Path $tools 'python')
+            $python=Join-Path $tools 'python/python.exe'
+            RequireHash $python 'FC50E7DA042C5AFDF66DE615DDEB8AEEA12BBFE098EDD81B82340DBD9D8D0DA6'
+            if((& $python --version).Trim() -cne 'Python 3.14.11' -or $LASTEXITCODE -ne 0){throw 'Pinned Python version differs'}
+            $env:PATH=(Split-Path -Parent $node)+';'+(Split-Path -Parent $pnpm)+';'+(Split-Path -Parent $python)+';'+$env:PATH
+            if(-not(Get-Command pwd.exe -ErrorAction SilentlyContinue)){
+              $adapterDir=Join-Path $root 'cwd-compat'
+              $null=New-Item -ItemType Directory -Path $adapterDir
+              $adapter=Join-Path $adapterDir 'pwd.cmd'
+              [IO.File]::WriteAllText($adapter,('@echo off'+[Environment]::NewLine+'cd'+[Environment]::NewLine),[Text.ASCIIEncoding]::new())
+              $env:PATH=$adapterDir+';'+$env:PATH
+              Write-Host ('Process-local cwd adapter SHA256='+ (Get-FileHash -LiteralPath $adapter).Hash)
+            }
+            $env:PNPM_HOME=Split-Path -Parent $pnpm
+            $env:npm_execpath=$pnpm; $env:NPM_CONFIG_PYTHON=$python; $env:PYTHON=$python
+            $env:GYP_MSVS_VERSION='2022';$env:CARGO_BUILD_JOBS='1'
+            $env:NPM_CONFIG_REGISTRY='https://registry.npmjs.org'
+            $env:NPM_CONFIG_USERCONFIG=Join-Path $root 'empty-user.npmrc'; [IO.File]::WriteAllText($env:NPM_CONFIG_USERCONFIG,'',$utf8)
+            $env:NPM_CONFIG_GLOBALCONFIG=Join-Path $root 'empty-global.npmrc'; [IO.File]::WriteAllText($env:NPM_CONFIG_GLOBALCONFIG,'',$utf8)
+            $env:PNPM_CONFIG_STORE_DIR=Join-Path $root 'pnpm-store'; $env:PNPM_CONFIG_CACHE_DIR=Join-Path $root 'pnpm-cache'
+            $env:PNPM_CONFIG_STATE_DIR=Join-Path $root 'pnpm-state';$env:PNPM_CONFIG_FROZEN_LOCKFILE='true'
+            $env:PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN='error';$env:NPM_CONFIG_CACHE=Join-Path $root 'npm-cache'
+            $env:CARGO_HOME=Join-Path $root 'cargo-home'
+            $env:ELECTRON_BUILDER_CACHE=Join-Path $root 'electron-builder-cache'
+            $env:ELECTRON_CACHE=Join-Path $root 'electron-download-cache'
+            $env:ORCA_BACKGROUND_LAUNCH='1';$env:ORCA_CLI_BUILD_COMPILER='bun'
+            $env:ORCA_RELEASE_JAVASCRIPT_BUILD_IDENTITY='dev';$env:ORCA_RELEASE_JAVASCRIPT_SOURCE_SHA=$sourceSha
+            $env:NODE_OPTIONS='--max-old-space-size=4096'
+            Record 'pinned-host-tools' 0 'Node24.24.0 exact archive+signed exe, pnpm12.18.0 native archive+exe, Python3.14.11 exact archive+exe'
+            # Preinstalled tools are identified, not represented as an immutable runner image.
+            $nativeReady=$false
+            try {
+              $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+              RequireHash $node '48D1892809AC34D21AED7B21B3FBF6D6A4273B34A6637215E02F2D8FCEFCB38E'
+              $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath|Select-Object -First 1)
+              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($vs)){throw 'Preinstalled VS 2022 x64 not found'}
+              $vc=Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+              if(-not (Test-Path -LiteralPath $vc -PathType Leaf)){throw 'Missing vcvars64'}
+              $vcenv=& $env:ComSpec /d /c ('call "'+$vc+'" >nul && set')
+              if($LASTEXITCODE -ne 0){throw 'MSVC environment activation failed'}
+              $allow=@('PATH','INCLUDE','LIB','LIBPATH','VCToolsInstallDir','WindowsSdkDir','WindowsSDKVersion','UniversalCRTSdkDir','UCRTVersion','VCINSTALLDIR','VisualStudioVersion','VSCMD_ARG_TGT_ARCH','VSCMD_ARG_HOST_ARCH','VCIDEInstallDir')
+              foreach($line in $vcenv){if($line -match '^([^=]+)=(.*)$' -and $Matches[1] -in $allow){[Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process')}}
+              $env:PATH=(Split-Path -Parent $node)+';'+(Split-Path -Parent $pnpm)+';'+(Split-Path -Parent $python)+';'+$env:PATH
+              if($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or $env:VisualStudioVersion -notmatch '^17\.'){throw 'Unexpected native compiler/architecture'}
+              foreach($name in @('cl.exe','link.exe','msbuild.exe','rustup.exe')){
+                $command=Get-Command $name -ErrorAction Stop
+                Write-Host ("HOST_TOOL {0} path={1} version={2} SHA256={3}" -f $name,$command.Source,(Get-Item -LiteralPath $command.Source).VersionInfo.FileVersion,(Get-FileHash -LiteralPath $command.Source).Hash)
+              }
+              # Only use exact already present Rust toolchain; never implicitly install or update it.
+              $rustup = (Get-Command rustup.exe -ErrorAction Stop).Source
+              $listed=@(& $rustup toolchain list)
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate preinstalled Rust toolchains' }
+              $rustc=$null;$cargo=$null;$selectedToolchain=$null
+              foreach($entry in $listed) {
+                $label=($entry.Trim() -split '\s+')[0]
+                if($label -notmatch '^(1\.101\.0|stable)-x86_64-pc-windows-msvc$'){continue}
+                $candidateRust=(& $rustup which rustc --toolchain $label).Trim()
+                if($LASTEXITCODE -ne 0){continue}
+                if((& $candidateRust --version) -notmatch '^rustc 1\.101\.0 ' -or $LASTEXITCODE -ne 0){continue}
+                $candidateCargo=(& $rustup which cargo --toolchain $label).Trim()
+                if($LASTEXITCODE -ne 0 -or (& $candidateCargo --version) -notmatch '^cargo 1\.101\.0 '){continue}
+                $rustc=$candidateRust;$cargo=$candidateCargo;$selectedToolchain=$label;break
+              }
+              if(-not $selectedToolchain){throw 'Pinned Rust 1.101.0 x64 is not present on this runner; no automatic download'}
+              $env:RUSTUP_TOOLCHAIN=$selectedToolchain
+              Write-Host ("HOST_TOOL rustc {0} SHA256={1}" -f (& $rustc --version),(Get-FileHash -LiteralPath $rustc).Hash)
+              Write-Host ("HOST_TOOL cargo {0} SHA256={1}" -f (& $cargo --version),(Get-FileHash -LiteralPath $cargo).Hash)
+              $nativeReady=$true
+              Record 'native-host-prerequisites' 0 ('VS '+$env:VisualStudioVersion+' SDK '+$env:WindowsSDKVersion+' exact installed Rust 1.101.0')
+            }catch {
+              Record 'native-host-prerequisites' 125 $_.Exception.Message
+            }
+          
+            $rootOK=RunPhase 'root-locked-install' $pnpm @('install','--frozen-lockfile','--ignore-scripts') $src 18
+            Check-Locks
+            if (-not $rootOK) { throw 'Root frozen install failed; no dependent stages' }
+            $bunOK=RunPhase 'rebuild-locked-bun' $pnpm @('rebuild','bun') $src 4
+            if ($bunOK) {
+              Push-Location $src
+              try { $bunVersion=(& $pnpm exec bun --version).Trim(); if($LASTEXITCODE -ne 0 -or $bunVersion -cne '1.4.4'){throw 'Locked Bun does not match expected version'};Write-Host ('BUN '+$bunVersion) } finally { Pop-Location }
+            }
+            Check-Locks
+            $workspaceOK=RunPhase 'original-workspace-build' $node @('config/scripts/workspace-package-build/build-workspace-packages.mjs') $src 8
+            $mobileOK=RunPhase 'mobile-frozen-install' $pnpm @('install','--frozen-lockfile') (Join-Path $src 'mobile') 14
+            Check-Locks
+            if ($workspaceOK -and $bunOK) {
+              $null=RunPhase 'strict-cli' $node @('config/scripts/cli-build/build-cli.mjs') $src 10
+              $null=RunPhase 'typecheck-ci' $pnpm @('run','typecheck:ci','--bun-concurrency=1','--bun-threads=1') $src 15
+              $null=RunPhase 'typecheck-e2e' $pnpm @('run','typecheck:e2e') $src 8
+            } else { Record 'strict-cli-and-typecheck' 125 'dependency or Bun stage unavailable' }
+            if($mobileOK -and $bunOK) {
+              $null=RunPhase 'mobile-typecheck' $pnpm @('run','typecheck') (Join-Path $src 'mobile') 8
+              $null=RunPhase 'mobile-test-typecheck' $pnpm @('run','typecheck:tests') (Join-Path $src 'mobile') 8
+            }else{Record 'mobile-typecheck' 125 'mobile install or Bun unavailable'}
+            if ($workspaceOK -and $mobileOK -and $bunOK) {
+              $javascriptOK=RunPhase 'original-product-javascript' $pnpm @('run','build:release:javascript') $src 18
+            }else{$javascriptOK=$false; Record 'original-product-javascript' 125 'required prior stage unavailable'}
+            if($nativeReady -and $workspaceOK) {
+              # Explicit pinned Electron headers for Electron-side native rebuild.
+              $headers=Join-Path $tools 'electron-headers.tgz';$nodeLib=Join-Path $tools 'electron-node.lib'
+              Get-Pinned 'https://electronjs.org/headers/v45.4.1/node-v45.4.1-headers.tar.gz' $headers '9eb7baab5d8bee54ca5c8af7a12295ab019c412e49457a07ed27fab6c92447f5' 'SHA256' @('electronjs.org','www.electronjs.org','artifacts.electronjs.org')
+              Get-Pinned 'https://electronjs.org/headers/v45.4.1/win-x64/node.lib' $nodeLib 'c4ba898a42b8e5e37eeecae6e89c9831d59e0e2d9a279b4189fc2b349ac63156' 'SHA256' @('electronjs.org','www.electronjs.org','artifacts.electronjs.org')
+              $hd=Join-Path $tools 'electron-headers';SafeTar $headers $hd
+              $headerRoot=Join-Path $hd 'node_headers'
+              if(-not(Test-Path -LiteralPath (Join-Path $headerRoot 'include/node/node.h') -PathType Leaf)){throw 'Pinned Electron header layout drift'}
+              # Exact tested electron-gyp layout: archive node_headers/include, local version cache, x64 and Release libraries.
+              $gypCache=Join-Path $env:USERPROFILE '.electron-gyp'
+              $versionRoot=Join-Path $gypCache '45.4.1'
+              if(Test-Path -LiteralPath $versionRoot){throw 'Preexisting Electron gyp cache; cannot prove clean inputs'}
+              $null=New-Item -ItemType Directory -Path $versionRoot -Force
+              Copy-Item -LiteralPath (Join-Path $headerRoot 'include') -Destination $versionRoot -Recurse
+              foreach($libDir in @('Release','x64')){
+                $null=New-Item -ItemType Directory -Path (Join-Path $versionRoot $libDir)
+                Copy-Item -LiteralPath $nodeLib -Destination (Join-Path $versionRoot ($libDir+'/node.lib'))
+                RequireHash (Join-Path $versionRoot ($libDir+'/node.lib')) 'C4BA898A42B8E5E37EEECAE6E89C9831D59E0E2D9A279B4189FC2B349AC63156'
+              }
+              [IO.File]::WriteAllText((Join-Path $versionRoot 'installVersion'),'11',$utf8)
+              $env:npm_config_nodedir=$versionRoot;$env:npm_config_devdir=$gypCache
+              $electronOK=RunPhase 'original-electron-native-runtime' $node @('config/scripts/native-build/node-addons/rebuild-native-deps.mjs') $src 18
+              if($electronOK -and $javascriptOK) {
+                $hostOK=RunPhase 'original-product-host-build' $pnpm @('run','build:release:host') $src 15
+              }else{$hostOK=$false;Record 'original-product-host-build' 125 'Electron native runtime or JavaScript output unavailable'}
+              $env:npm_config_nodedir=$null;$env:npm_config_devdir=$null
+              # Separate remote Node24.22.3 target; original source downloads and verifies its pin & headers.
+              $slotOK=RunPhase 'win32-x64-real-native-prebuild' $node @('--disable-warning=MODULE_TYPELESS_PACKAGE_JSON','config/scripts/orcad-distribution/prebuilds/build-orcad-prebuilds.mjs','--slot=win32-x64') $src 18
+              if($slotOK){
+                $requireSlotOK=RunPhase 'win32-x64-slot-require' $node @('--disable-warning=MODULE_TYPELESS_PACKAGE_JSON','config/scripts/orcad-distribution/prebuilds/build-orcad-prebuilds.mjs','--require-slots=win32-x64') $src 3
+                $smokeOK=RunPhase 'win32-x64-slot-smoke' $node @('--disable-warning=MODULE_TYPELESS_PACKAGE_JSON','config/scripts/orcad-distribution/prebuilds/build-orcad-prebuilds.mjs','--slot=win32-x64','--smoke') $src 7
+              }else{$requireSlotOK=$false;$smokeOK=$false;Record 'win32-x64-slot-smoke' 125 'native prebuild failed'}
+              if($requireSlotOK -and $smokeOK -and $javascriptOK){
+                $partialOK=RunPhase 'win32-x64-partial-template' $node @('--disable-warning=MODULE_TYPELESS_PACKAGE_JSON','config/scripts/orcad-distribution/template/build-orcad-template.mjs','--targets','win32-x64') $src 15
+                if($partialOK){
+                  $verifyArgs=@('-e',"const fs=require('node:fs');const m=JSON.parse(fs.readFileSync('out/orcad-template/orcad-template.json','utf8'));const p=JSON.parse(fs.readFileSync('out/orcad-template/out/package.json','utf8'));if(p.commit!=='e6d773d25a4aeeb2473d216e435d532cfb0c41bb')throw Error('partial output commit differs');if(JSON.stringify(Object.keys(m.targets))!==JSON.stringify(['win32-x64']))throw Error('not exact single-slot partial');require('./config/scripts/orcad-distribution/template/verify-packaged-orcad-template.cjs').verifyPackagedOrcadTemplate('out',['win32-x64']);console.log(JSON.stringify({schema:m.schemaVersion,common:Object.keys(m.commonSha256).length,targetFiles:Object.keys(m.targets['win32-x64'].files).length,upstreamReused:0,fullNineSlot:false,nsis:false,runtimeExecuted:'win32-x64 smoke only'}))")
+                  $verified=RunPhase 'win32-x64-partial-template-integrity' $node $verifyArgs $src 4
+                  if($verified){
+                    $manifest=Join-Path $src 'out/orcad-template/orcad-template.json'
+                    Write-Host ("PARTIAL_MANIFEST_SHA256={0}" -f (Get-FileHash -LiteralPath $manifest).Hash)
+                    Get-Content -Raw -LiteralPath $manifest | Write-Host
+                  }
+                }
+              }else{Record 'win32-x64-partial-template' 125 'required native smoke/JavaScript output unavailable'}
+            }else{
+              Record 'original-product-host-build' 125 'native host prerequisite unavailable'
+              Record 'win32-x64-real-native-prebuild' 125 'native host prerequisite unavailable'
+              Record 'win32-x64-partial-template' 125 'native host prerequisite unavailable'
+            }
+            Check-Locks
+            Native 'git.exe' @('-C',$src,'diff','--exit-code','--','package.json','pnpm-lock.yaml','pnpm-workspace.yaml','mobile/package.json','mobile/pnpm-lock.yaml','mobile/pnpm-workspace.yaml','native/orca-sidecar/Cargo.lock','native/orca-terminal-host/Cargo.lock','native/windows-agent-hook/Cargo.lock','native/windows-cli-launcher/Cargo.lock')
+            Record 'unchanged-source-locks' 0 'verified after all executed phases'
+          } catch {
+            Record 'qualification-exception' 1 $_.Exception.Message
+          } finally {
+            $summary=[ordered]@{
+              source=$sourceSha; tree=$sourceTree; workflow=$env:GITHUB_WORKFLOW_SHA; runner=$env:RUNNER_ENVIRONMENT
+              mode='local_only'; requestedPlatform='win32-x64'; fullNineSlot=$false; fullNSIS=$false
+              officialOtherTargetInputsDownloaded=0; artifactUploaded=$false; signed=$false; published=$false
+              status='windows local qualification only, not a release result'
+              stages=$results.ToArray()
+            }
+            Write-Host ($summary|ConvertTo-Json -Depth 8)
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value @('### Windows local-only qualification','','Exact public b42 source; no artifact upload, signing, release or other-platform input. Full nine-slot template and NSIS explicitly NOT RUN.','','| Stage | Exit |','|---|---|')
+              foreach($r in $results){Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ('| '+$r.stage+' | '+$r.exit+' |')}
+            }
+          }
+          $required=@('source','pinned-host-tools','native-host-prerequisites','root-locked-install','rebuild-locked-bun','original-workspace-build','mobile-frozen-install','strict-cli','typecheck-ci','typecheck-e2e','mobile-typecheck','mobile-test-typecheck','original-product-javascript','original-electron-native-runtime','original-product-host-build','win32-x64-real-native-prebuild','win32-x64-slot-require','win32-x64-slot-smoke','win32-x64-partial-template','win32-x64-partial-template-integrity','unchanged-source-locks')
+          $bad=@($results | Where-Object {$_.exit -ne 0})
+          $missing=@($required | Where-Object { $name=$_; @($results|Where-Object {$_.stage -ceq $name}).Count -ne 1 })
+          $unexpected=@($results|Where-Object {$_.stage -cnotin $required})
+          if($missing.Count){Write-Host ('Missing or duplicate mandatory receipts: '+($missing -join ', '))}
+          if($unexpected.Count){Write-Host ('Unexpected/incomplete receipts: '+(($unexpected|ForEach-Object {$_.stage}) -join ', '))}
+          if($bad.Count -gt 0 -or $missing.Count -gt 0 -or $unexpected.Count -gt 0){throw 'One or more real qualification stages failed, missing, duplicated or protected; see actual stage receipts'}
+          
